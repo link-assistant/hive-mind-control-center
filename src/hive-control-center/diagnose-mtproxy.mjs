@@ -524,7 +524,11 @@ const socketLines = socketResult.stdout
   .split(/\r?\n/)
   .filter(
     (line) =>
-      new RegExp(`[.]${options.port}\\s`).test(line) && line.includes(serverIp)
+      line.includes(serverIp) &&
+      line
+        .split(/\s+/)
+        .slice(0, -1)
+        .some((field) => field.endsWith(`.${options.port}`))
   );
 if (!socketLines.length) {
   note(`no local TCP sockets to ${serverIp}:${options.port}`);

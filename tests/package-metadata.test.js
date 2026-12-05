@@ -37,13 +37,14 @@ function windowsSymlinkSkipReason() {
 const symlinkSkipReason = windowsSymlinkSkipReason();
 
 describe('publishable package metadata', () => {
-  it('uses the real link-foundation example package name', () => {
-    expect(packageJson.name).toBe('@link-foundation/example-package-name');
+  it('uses the repository-specific public npm package identity', () => {
+    expect(packageJson.name).toBe('@link-assistant/hive-mind-control-center');
     expect(packageJson.publishConfig).toEqual({ access: 'public' });
-    expect(lockJson.name).toBe('@link-foundation/example-package-name');
-    expect(lockJson.packages[''].name).toBe(
-      '@link-foundation/example-package-name'
+    expect(packageJson.repository.url).toBe(
+      'git+https://github.com/link-assistant/hive-mind-control-center.git'
     );
+    expect(lockJson.name).toBe(packageJson.name);
+    expect(lockJson.packages[''].name).toBe(packageJson.name);
   });
 
   it('defines a globally installable CLI command', () => {
