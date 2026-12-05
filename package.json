@@ -1,5 +1,5 @@
 {
-  "name": "@link-foundation/example-package-name",
+  "name": "@link-assistant/hive-mind-control-center",
   "version": "0.11.31",
   "description": "A JavaScript/TypeScript package template for AI-driven development",
   "type": "module",
@@ -61,7 +61,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/link-foundation/js-ai-driven-development-pipeline-template.git"
+    "url": "git+https://github.com/link-assistant/hive-mind-control-center.git"
   },
   "engines": {
     "node": ">=20.0.0"

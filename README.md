@@ -2,9 +2,8 @@
 
 A comprehensive template for AI-driven JavaScript/TypeScript development with full CI/CD pipeline support.
 
-This repository publishes the real test package
-`@link-foundation/example-package-name` so the template release pipeline is
-validated end to end with npm trusted publishing.
+The release workflow targets the public npm package
+`@link-assistant/hive-mind-control-center`.
 
 ## Features
 
@@ -292,10 +291,10 @@ Add regex patterns to `.lycheeignore` to exclude URLs from checks (e.g., local d
 
 ### Updating Package Name
 
-After creating a repository from this template, update the package name in:
-
-1. `package.json`: replace `"@link-foundation/example-package-name"` with your package name
-2. `.changeset/config.json`: Package references
+After creating a repository from this template, set the package name and
+repository URL in `package.json`. Run `npm install --package-lock-only` to
+update the root lockfile, then update the package name in the front matter of
+any pending `.changeset/*.md` fragments.
 
 Release scripts derive the package name from `package.json` at runtime, so no
 script-level package-name constants need to be edited during template adoption.
