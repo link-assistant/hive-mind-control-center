@@ -75,6 +75,26 @@ const run = (cmd, args, timeout = 20000) => {
   return r.status === 0 ? (r.stdout || '') : '';
 };
 const read = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } };
+const readTail = (file, bytes = 256 * 1024) => {
+  try {
+    const fd = fs.openSync(file, 'r');
+    const { size } = fs.fstatSync(fd);
+    const length = Math.min(size, bytes);
+    const buffer = Buffer.alloc(length);
+    fs.readSync(fd, buffer, 0, length, size - length);
+    fs.closeSync(fd);
+    return buffer.toString('utf8');
+  } catch {
+    return '';
+  }
+};
+const claudeAuthExpired = (text) =>
+  /Failed to authenticate: this login reached its time limit and cannot be renewed/i.test(text) ||
+  /Authentication expired\s*[—–-]\s*re-login required/i.test(text) ||
+  (/authentication_failed/i.test(text) && /\bclaude\b/i.test(text));
+const claudeSubscriptionInactive = (text) =>
+  /Subscription access is inactive for this organization/i.test(text) ||
+  /oauth_org_not_allowed/i.test(text);
 const redact = (text) => text
   .replace(/--configuration\b.*/s, '--configuration [redacted]')
   .replace(/\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/g, '$1***')
@@ -442,4 +462,27 @@ for (const c of containers.values()) {
   if (sidecarUp && client.agentResets && client.lastRetry) report[report.length - 1] += `. Each resume repeats the same steps (formal-ai#1328): ./auto-fix.mjs --collect ${c.execution || c.name} shows whether it loops`;
 }
 
-console.log('AF_JSON:' + JSON.stringify({ report, browsers, orphans: orphanList, zombies: Object.fromEntries(zombies), formalAi, sampleSeconds: round(seconds, 1) }));
+const authExpired = [];
+for (const c of containers.values()) {
+  if (c.tool !== 'claude' || !c.log) continue;
+  const tail = readTail(c.log);
+  const subscriptionInactive = claudeSubscriptionInactive(tail);
+  if (!claudeAuthExpired(tail) && !subscriptionInactive) continue;
+  const retry = [...tail.matchAll(/Retry (\d+) in ([^\n]+?) \(session preserved\)/g)].pop();
+  const entry = {
+    container: c.name,
+    task: c.url,
+    execution: c.execution || null,
+    retry: retry ? { attempt: Number(retry[1]), in: retry[2].trim() } : null,
+    subscriptionInactive,
+  };
+  authExpired.push(entry);
+  say(
+    (subscriptionInactive
+      ? `Claude subscription access is inactive in ${label(c)}: billing or admin action required`
+      : `Claude authentication expired in ${label(c)}: re-login required`) +
+      (entry.retry ? `; Hive Mind retry ${entry.retry.attempt} in ${entry.retry.in}` : '')
+  );
+}
+
+console.log('AF_JSON:' + JSON.stringify({ report, browsers, orphans: orphanList, zombies: Object.fromEntries(zombies), formalAi, authExpired, sampleSeconds: round(seconds, 1) }));

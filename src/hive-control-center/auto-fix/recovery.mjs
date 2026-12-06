@@ -25,6 +25,62 @@ try {
   tracked = JSON.parse(fs.readFileSync(process.env.HOME + '/.hive-mind/state/sessions.json', 'utf8')).sessions || {};
 } catch {}
 const trackedUuids = new Set(Object.values(tracked).map((s) => s.executionUuid).filter(Boolean));
+const STATE = process.env.HOME + '/.hive-mind/state/auto-fix-reports.json';
+let store = {};
+try {
+  store = JSON.parse(fs.readFileSync(STATE, 'utf8'));
+} catch {}
+store.reported ||= {};
+let storeChanged = false;
+const readTail = (file, bytes = 256 * 1024) => {
+  try {
+    const fd = fs.openSync(file, 'r');
+    const { size } = fs.fstatSync(fd);
+    const length = Math.min(size, bytes);
+    const buffer = Buffer.alloc(length);
+    fs.readSync(fd, buffer, 0, length, size - length);
+    fs.closeSync(fd);
+    return buffer.toString('utf8');
+  } catch {
+    return '';
+  }
+};
+const claudeAuthExpired = (text) =>
+  /Failed to authenticate: this login reached its time limit and cannot be renewed/i.test(text) ||
+  /Authentication expired\s*[—–-]\s*re-login required/i.test(text) ||
+  (/authentication_failed/i.test(text) && /\bclaude\b/i.test(text));
+const claudeSubscriptionInactive = (text) =>
+  /Subscription access is inactive for this organization/i.test(text) ||
+  /oauth_org_not_allowed/i.test(text);
+const claudeAuthStatus = () => {
+  for (const file of [
+    process.env.HOME + '/.claude/.hive-mind-auth/claude/.credentials.json',
+    process.env.HOME + '/.claude/.credentials.json',
+  ]) {
+    try {
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const oauth = data.claudeAiOauth || data;
+      const expiresAt = Number(oauth.expiresAt) || null;
+      const refreshTokenExpiresAt = Number(oauth.refreshTokenExpiresAt) || null;
+      const now = Date.now();
+      const detail = [
+        expiresAt ? 'access token expires ' + new Date(expiresAt).toISOString() : 'access token expiry unknown',
+        refreshTokenExpiresAt ? 'refresh token expires ' + new Date(refreshTokenExpiresAt).toISOString() : 'refresh token expiry unknown',
+      ].join('; ');
+      return { valid: (expiresAt && expiresAt > now) || (refreshTokenExpiresAt && refreshTokenExpiresAt > now), expiresAt, refreshTokenExpiresAt, detail };
+    } catch {}
+  }
+  return { valid: false, expiresAt: null, refreshTokenExpiresAt: null, detail: 'no readable Claude credentials' };
+};
+const AUTH_WAIT_MIN_MINUTES = 5;
+const AUTH_WAIT_MAX_MINUTES = 30;
+const authBackoffMinutes = (attempts) =>
+  Math.min(AUTH_WAIT_MAX_MINUTES, AUTH_WAIT_MIN_MINUTES * 2 ** Math.max(0, (Number(attempts) || 1) - 1));
+const claudeAuth = claudeAuthStatus();
+if (claudeAuth.valid && store.authWait?.claude && !store.authWait.claude.subscriptionInactive) {
+  delete store.authWait.claude;
+  storeChanged = true;
+}
 
 let dir = path.dirname(fs.realpathSync(sh('command -v hive-telegram-bot')));
 while (dir !== '/' && !(fs.existsSync(dir + '/package.json') && JSON.parse(fs.readFileSync(dir + '/package.json', 'utf8')).name === '@link-assistant/hive-mind')) dir = path.dirname(dir);
@@ -175,6 +231,55 @@ try {
     if (state === 'needs-resume' && (Number(options.resumeCount) || 0) >= PARAMS.maxResumes) state = 'resume-limit';
 
     let action = null;
+    let authAction = null;
+    const tail = ['needs-resume', 'bot-recovering', 'stopped-by-user', 'resume-limit', 'running-elsewhere'].includes(state) || /^exited-/.test(state)
+      ? readTail(e.logPath)
+      : '';
+    const subscriptionInactive = claudeSubscriptionInactive(tail);
+    const authExpired = (claudeAuthExpired(tail) || subscriptionInactive) && tail !== '';
+    if (authExpired) {
+      const previous = store.authWait?.claude || {};
+      const nextAt = Date.parse(previous.nextAttemptAt || '') || 0;
+      if (state === 'needs-resume') {
+        if (claudeAuth.valid && !subscriptionInactive) {
+          if (store.authWait?.claude) {
+            delete store.authWait.claude;
+            storeChanged = true;
+          }
+          authAction = 'Claude authentication expired, but credentials are valid again; resuming';
+        } else if (nextAt && Date.now() < nextAt) {
+          state = 'auth-expired';
+          authAction = subscriptionInactive
+            ? `Claude subscription access is inactive — billing or admin action required; next retry after ${new Date(nextAt).toISOString()} (${authBackoffMinutes(previous.attempts)} min backoff)`
+            : `Claude authentication expired — re-login required; next retry after ${new Date(nextAt).toISOString()} (${authBackoffMinutes(previous.attempts)} min backoff)`;
+        } else {
+          const attempts = Math.max(1, (Number(previous.attempts) || 0) + 1);
+          store.authWait ||= {};
+          store.authWait.claude = {
+            tool: 'claude',
+            attempts,
+            firstDetectedAt: previous.firstDetectedAt || new Date().toISOString(),
+            lastDetectedAt: new Date().toISOString(),
+            nextAttemptAt: new Date(Date.now() + authBackoffMinutes(attempts) * 60000).toISOString(),
+            lastKey: e.uuid + '#1',
+            lastUrl: args?.[0] || null,
+            reloginRequired: true,
+            subscriptionInactive,
+            credentialExpiresAt: claudeAuth.expiresAt ? new Date(claudeAuth.expiresAt).toISOString() : null,
+            credentialRefreshExpiresAt: claudeAuth.refreshTokenExpiresAt ? new Date(claudeAuth.refreshTokenExpiresAt).toISOString() : null,
+            detail: claudeAuth.detail,
+          };
+          storeChanged = true;
+          authAction = subscriptionInactive
+            ? `Claude subscription access is inactive — billing or admin action required; retrying now after ${authBackoffMinutes(attempts - 1)} min backoff`
+            : `Claude authentication expired — re-login required; retrying now after ${authBackoffMinutes(attempts - 1)} min backoff`;
+        }
+      } else {
+        authAction = subscriptionInactive
+          ? 'Claude subscription access is inactive — billing or admin action required'
+          : `Claude authentication expired — re-login required${claudeAuth.valid ? ' (credentials are valid again)' : ''}`;
+      }
+    }
     if (acting && PARAMS.act && state === 'needs-resume') {
       // 137: the original container, whose whole writable layer gets committed.
       // 127: a failed resume container on top of an existing snapshot (small).
@@ -195,6 +300,7 @@ try {
         busyUrls.add(args[0]);
       }
     }
+    if (authAction) action = action ? action + '; ' + authAction : authAction;
     // Once the snapshot-derived container runs, the stopped containers it was
     // committed from are full duplicates of what its image holds.
     if (acting && PARAMS.cleanup && state === 'running') {
@@ -213,4 +319,11 @@ try {
 } finally {
   if (acting) fs.rmSync(LOCK, { recursive: true, force: true });
 }
-console.log('AF_JSON:' + JSON.stringify({ tasks: results, cleaned, lockNote }));
+if (storeChanged) {
+  try {
+    fs.mkdirSync(path.dirname(STATE), { recursive: true });
+    fs.writeFileSync(STATE + '.tmp', JSON.stringify(store, null, 1) + '\n', { mode: 0o600 });
+    fs.renameSync(STATE + '.tmp', STATE);
+  } catch {}
+}
+console.log('AF_JSON:' + JSON.stringify({ tasks: results, cleaned, lockNote, auth: { valid: claudeAuth.valid, detail: claudeAuth.detail } }));

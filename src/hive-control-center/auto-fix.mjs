@@ -195,6 +195,12 @@
 //     ./auto-fix.mjs --update-all-dependencies
 //   Collect runs (successful ones too), change nothing else:
 //     ./auto-fix.mjs --collect <uuid> ...   or   --collect-matching formal-ai
+//   List unreported dead tasks only (no facts, no posts):
+//     ./auto-fix.mjs --report-candidates
+//   Report one execution only (recovery, cleanup and following do not run):
+//     ./auto-fix.mjs --report-only <uuid|session> [--report-dry]
+//   Report without host facts/evidence (faster, less detail):
+//     ./auto-fix.mjs --report-only <uuid|session> --report-skip-facts
 //   Change nothing anywhere, show what would happen: ./auto-fix.mjs --dry-run
 //     (also with --check-tasks: which browsers would be killed and why not)
 //   Report only, change nothing: ./auto-fix.mjs --no-resume --no-cleanup
@@ -427,6 +433,25 @@ const config = makeConfig({
         description:
           'At most this many issues/comments per run (one per failure signature)',
       })
+      .option('report-only', {
+        type: 'array',
+        string: true,
+        default: [],
+        description:
+          'Only report these executions (UUID prefixes or session names), in this run; recovery, cleanup, following and disk work do not run',
+      })
+      .option('report-candidates', {
+        type: 'boolean',
+        default: false,
+        description:
+          'Only list the unreported dead task attempts that would be reported; collect no facts and post nothing',
+      })
+      .option('report-skip-facts', {
+        type: 'boolean',
+        default: false,
+        description:
+          'Skip host facts and evidence collection; report from start-command logs only (faster, less detail)',
+      })
       .option('public-logs', {
         type: 'boolean',
         default: false,
@@ -587,6 +612,9 @@ const config = makeConfig({
     'report-failed',
     'report-repo',
     'max-reports',
+    'report-only',
+    'report-candidates',
+    'report-skip-facts',
     'public-logs',
     'follow',
     'dss-clean',
@@ -674,6 +702,14 @@ const config = makeConfig({
   }
 }
 
+config.reportOnly = (
+  Array.isArray(config.reportOnly)
+    ? config.reportOnly
+    : config.reportOnly
+      ? [config.reportOnly]
+      : []
+).filter(Boolean);
+
 // --dry-run turns off every action, whatever else was given.
 if (config.dryRun) {
   Object.assign(config, {
@@ -758,7 +794,13 @@ const b64 = (text) => Buffer.from(text).toString('base64');
 // connection (code 255); those are retried instead of failing the run.
 const ssh = async (
   command,
-  { silent = false, mirror = !silent, ignoreErrors = false, retries = 3 } = {}
+  {
+    silent = false,
+    mirror = !silent,
+    ignoreErrors = false,
+    retries = 3,
+    stdin,
+  } = {}
 ) => {
   if (!silent) {
     console.log(
@@ -769,6 +811,7 @@ const ssh = async (
     try {
       const result = await $({
         mirror,
+        ...(stdin === undefined ? {} : { stdin }),
       })`sshpass -p ${PASS} ssh ${SSH_OPTS.split(' ')} ${USER}@${IP} ${command}`;
       log(`Exit code: ${result.code}`);
       return result;
@@ -837,18 +880,31 @@ const containerModuleDetached = async (
   const file = `${dir}/module.mjs`;
   const out = `${dir}/out.log`;
   const exit = `${dir}/exit`;
-  const start = [
+  const write = [
     `mkdir -p ${dir}`,
     `chmod 700 ${dir}`,
-    `echo ${b64(code)} | base64 -d > ${file}`,
+    `cat > ${file}`,
     `chmod 600 ${file}`,
-    `nohup sh -c 'node ${file} > ${out} 2>&1; echo $? > ${exit}' >/dev/null 2>&1 &`,
   ].join(' && ');
-  await ssh(
+  const written = await ssh(
+    `docker exec -i ${CONTAINER} bash -lc '${write}'`,
+    { silent: true, stdin: code }
+  );
+  if (written.code !== 0)
+    throw new Error(
+      `Could not write detached container module (exit ${written.code}): ${(written.stderr || written.stdout || '').slice(-500)}`
+    );
+  const start = `nohup sh -c 'node ${file} > ${out} 2>&1; echo $? > ${exit}' >/dev/null 2>&1 &`;
+  const started = await ssh(
     `docker exec -d ${CONTAINER} bash -lc 'echo ${b64(start)} | base64 -d | bash'`,
     { silent: true }
   );
+  if (started.code !== 0)
+    throw new Error(
+      `Could not start detached container module (exit ${started.code}): ${(started.stderr || started.stdout || '').slice(-500)}`
+    );
   const deadline = Date.now() + timeoutMs;
+  const seenProgress = new Set();
   for (;;) {
     const poll = [
       `if [ -f ${exit} ]; then`,
@@ -865,6 +921,11 @@ const containerModuleDetached = async (
       { silent: true, ignoreErrors: true, retries: 1 }
     );
     const text = result.stdout || '';
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('AF_PROGRESS:') || seenProgress.has(line)) continue;
+      seenProgress.add(line);
+      console.log(`>>> ${line.slice('AF_PROGRESS:'.length)}`);
+    }
     if (text.includes('__DONE__')) {
       const body = text
         .slice(text.indexOf('__DONE__') + '__DONE__'.length)
@@ -991,6 +1052,30 @@ const getContainerStatus = async () => {
     await sleep(5000);
   }
   return 'unknown';
+};
+
+const ensureContainerRunning = async () => {
+  const status = await getContainerStatus();
+  if (status === 'running') return;
+  if (status === 'not_found')
+    throw new Error(
+      `${CONTAINER} does not exist; redeploy it before reporting`
+    );
+  if (status === 'unknown')
+    throw new Error(
+      `Could not read the ${CONTAINER} container status; nothing was changed`
+    );
+  if (config.dryRun)
+    throw new Error(
+      `${CONTAINER} is ${status}; a dry run does not start it`
+    );
+  console.log(`>>> Starting ${CONTAINER} (${status}) for reporting`);
+  await ssh(`docker start ${CONTAINER}`);
+  for (let waited = 0; waited < 120; waited += 5) {
+    if ((await getContainerStatus()) === 'running') return;
+    await sleep(5000);
+  }
+  throw new Error(`${CONTAINER} did not start within 120s`);
 };
 
 // The modules that run on the server live next to this script in auto-fix/,
@@ -1295,36 +1380,60 @@ const DSS = {
 // container's final state, its layer and Git work) are collected first and
 // copied into the bot container, where the report module runs with
 // hive-mind's own log uploader and sanitizer and the bot's gh login.
-const reportDeadTasks = async () => {
+const reportCandidates = async () => {
   const sinceMs = Date.now() - config.sinceHours * 3600000;
   const { events } = await containerModule(REPORT_MODULE, {
     mode: 'candidates',
     sinceMs,
     reportFailed: config.reportFailed,
     repo: config.reportRepo,
+    ids: config.reportOnly,
   });
   if (!events.length) {
     console.log('>>> No unreported dead tasks');
-    return;
+    return events;
   }
   for (const ev of events)
     console.log(
-      `>>>   ${ev.reason}: ${ev.url || ev.sessionName} attempt ${ev.attempt} (exit ${ev.exitCode ?? '?'}${ev.exitReason ? ', ' + ev.exitReason : ''})`
+      `>>>   ${ev.reason}: ${ev.url || ev.sessionName} attempt ${ev.attempt} (${ev.uuid}#${ev.attempt}, exit ${ev.exitCode ?? '?'}${ev.exitReason ? ', ' + ev.exitReason : ''})`
     );
+  return events;
+};
+
+const reportDeadTasks = async () => {
+  const stage = (message) =>
+    console.log(`>>> [report] ${message} (${new Date().toISOString()})`);
+  stage('listing unreported dead task attempts');
+  const events = await reportCandidates();
+  if (!events.length) return;
+  stage(`${events.length} attempt(s) selected`);
   const evidenceDir = '/root/auto-fix/evidence';
-  await hostModule(HOST_FACTS_MODULE, {
-    events,
-    out: '/root/auto-fix/facts.json',
-    evidenceDir,
-  });
-  await ssh(
-    `docker exec -u 0 ${CONTAINER} rm -rf /tmp/auto-fix-evidence && docker cp /root/auto-fix/facts.json ${CONTAINER}:/tmp/auto-fix-facts.json && docker exec -u 0 ${CONTAINER} chmod 644 /tmp/auto-fix-facts.json`,
-    { silent: true }
-  );
-  // Evidence is large and optional: a failed copy must not stop the report.
-  await ssh(
-    `if [ -d ${evidenceDir} ]; then docker cp ${evidenceDir} ${CONTAINER}:/tmp/auto-fix-evidence && docker exec -u 0 ${CONTAINER} chmod -R a+rX /tmp/auto-fix-evidence; fi`,
-    { silent: true, ignoreErrors: true }
+  let factsPath = null;
+  if (config.reportSkipFacts) {
+    stage('skipping host facts and evidence (--report-skip-facts)');
+  } else {
+    stage(
+      'collecting host facts (journal, container state, Git work); this can take a minute per attempt'
+    );
+    await hostModule(HOST_FACTS_MODULE, {
+      events,
+      out: '/root/auto-fix/facts.json',
+      evidenceDir,
+    });
+    factsPath = '/tmp/auto-fix-facts.json';
+    stage('host facts ready; copying facts and evidence into the bot container');
+    await ssh(
+      `docker exec -u 0 ${CONTAINER} rm -rf /tmp/auto-fix-evidence && docker cp /root/auto-fix/facts.json ${CONTAINER}:/tmp/auto-fix-facts.json && docker exec -u 0 ${CONTAINER} chmod 644 /tmp/auto-fix-facts.json`,
+      { silent: true }
+    );
+    // Evidence is large and optional: a failed copy must not stop the report.
+    await ssh(
+      `if [ -d ${evidenceDir} ]; then docker cp ${evidenceDir} ${CONTAINER}:/tmp/auto-fix-evidence && docker exec -u 0 ${CONTAINER} chmod -R a+rX /tmp/auto-fix-evidence; fi`,
+      { silent: true, ignoreErrors: true }
+    );
+  }
+  stage(
+    `analyzing ${events.length} attempt(s) and ${config.reportDry ? 'writing previews' : 'posting reports'}`
   );
   let results = [];
   let errors = [];
@@ -1332,8 +1441,8 @@ const reportDeadTasks = async () => {
     ({ results, errors } = await containerModuleDetached(REPORT_MODULE, {
       mode: 'report',
       events,
-      factsPath: '/tmp/auto-fix-facts.json',
-      evidenceDir: '/tmp/auto-fix-evidence',
+      factsPath,
+      evidenceDir: config.reportSkipFacts ? null : '/tmp/auto-fix-evidence',
       dry: config.reportDry,
       repo: config.reportRepo,
       publicLogs: config.publicLogs,
@@ -1347,6 +1456,7 @@ const reportDeadTasks = async () => {
       ignoreErrors: true,
     });
   }
+  stage('report finished');
   for (const r of results)
     console.log(
       `>>>   ${r.signature}: ${r.action}${r.url ? ' ' + r.url : ''}${r.preview ? ' (preview in the container: ' + r.preview + ')' : ''}  [${r.keys.length} attempt(s)]`
@@ -1738,6 +1848,36 @@ if (config.checkUploads) {
     process.exit(2);
   if (result.act && result.killed.some((k) => k.action.startsWith('could not')))
     process.exit(1);
+  process.exit(0);
+}
+
+// --report-candidates and --report-only: the report path alone, in small parts.
+if (config.reportCandidates || config.reportOnly.length) {
+  try {
+    await ensureContainerRunning();
+  } catch (error) {
+    console.error(`>>> ERROR: ${error.message}`);
+    process.exit(1);
+  }
+  if (config.reportCandidates) {
+    nextStep('Listing unreported dead task attempts');
+    try {
+      await reportCandidates();
+    } catch (error) {
+      console.error(`>>> ERROR: ${error.message}`);
+      process.exit(1);
+    }
+    process.exit(0);
+  }
+  nextStep(
+    `Reporting only ${config.reportOnly.join(', ')} to ${config.reportRepo}${config.reportDry ? ' (dry run: previews only)' : ''}`
+  );
+  try {
+    await reportDeadTasks();
+  } catch (error) {
+    console.error(`>>> ERROR: ${error.message}`);
+    process.exit(1);
+  }
   process.exit(0);
 }
 
@@ -2222,7 +2362,7 @@ const deadline = Date.now() + config.waitMinutes * 60000;
 // With --no-resume nothing here resumes a task: one that needs it is reported
 // and listed, and waiting for it would only run out the --wait-minutes clock.
 const ACTIVE = new Set([
-  ...(config.resume ? ['needs-resume'] : []),
+  ...(config.resume ? ['needs-resume', 'auth-expired'] : []),
   'resuming',
   'bot-recovering',
 ]);
@@ -2336,7 +2476,10 @@ echo "snapshots_running=$(pgrep -fc '^docker commit ')"
     console.log(
       `>>>   ${task.url || task.name}  [${task.state}${task.resumes ? `, resumed ${task.resumes}x` : ''}]  ${task.name}: ${task.container || 'no container'}`
     );
-    if (task.action) console.log(`>>>     ${task.action}`);
+    if (task.action)
+      console.log(
+        `>>>     ${/^Claude (authentication expired|subscription access)/.test(task.action) ? 'WARNING: ' : ''}${task.action}`
+      );
   }
   const completed = tasks.filter((t) => t.state === 'completed').length;
   if (completed)

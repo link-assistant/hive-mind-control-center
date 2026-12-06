@@ -58,6 +58,7 @@ const run = (cmd, args, opts = {}) => {
   const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 600000, ...opts });
   return { code: r.status, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() };
 };
+const progress = (message) => console.log('AF_PROGRESS:' + message);
 const startCommand = sh("command -v '$'");
 const STATE = process.env.HOME + '/.hive-mind/state/auto-fix-reports.json';
 const BOT_LOG = process.env.HOME + '/hive-telegram-bot.log';
@@ -104,6 +105,31 @@ const stateKey = (key) => PARAMS.repo + ' ' + key;
 const isReported = (key) => !!state.reported[stateKey(key)] || String(state.reported[key]?.url || '').includes('github.com/' + PARAMS.repo + '/');
 const markReported = (key, entry) => {
   state.reported[stateKey(key)] = entry;
+};
+const noteAuthFailure = (ev, auth, subscriptionInactive = false) => {
+  state.authWait ||= {};
+  if (auth.valid && !subscriptionInactive) {
+    delete state.authWait.claude;
+    return;
+  }
+  const now = Date.now();
+  const previous = state.authWait.claude || {};
+  const due = !previous.nextAttemptAt || now >= (Date.parse(previous.nextAttemptAt) || 0);
+  const attempts = due ? Math.max(1, (Number(previous.attempts) || 0) + 1) : Math.max(1, Number(previous.attempts) || 1);
+  state.authWait.claude = {
+    tool: 'claude',
+    attempts,
+    firstDetectedAt: previous.firstDetectedAt || new Date(now).toISOString(),
+    lastDetectedAt: new Date(now).toISOString(),
+    nextAttemptAt: due ? new Date(now + authBackoffMinutes(attempts) * 60000).toISOString() : previous.nextAttemptAt,
+    lastKey: ev.key,
+    lastUrl: ev.url || null,
+    reloginRequired: true,
+    subscriptionInactive,
+    credentialExpiresAt: auth.expiresAt ? new Date(auth.expiresAt).toISOString() : null,
+    credentialRefreshExpiresAt: auth.refreshTokenExpiresAt ? new Date(auth.refreshTokenExpiresAt).toISOString() : null,
+    detail: auth.detail,
+  };
 };
 
 const listJson = (args) => {
@@ -227,11 +253,44 @@ const stoppedByUser = (sessionName, finishedAt) => {
   return stopEvents.some((s) => s.name === sessionName && s.at <= end + 60000 && s.at >= end - 10 * 60000);
 };
 
-const reasonOf = (e, a, lost) => {
+const claudeAuthExpired = (text) =>
+  /Failed to authenticate: this login reached its time limit and cannot be renewed/i.test(text) ||
+  /Authentication expired\s*[—–-]\s*re-login required/i.test(text) ||
+  (/authentication_failed/i.test(text) && /\bclaude\b/i.test(text));
+const claudeSubscriptionInactive = (text) =>
+  /Subscription access is inactive for this organization/i.test(text) ||
+  /oauth_org_not_allowed/i.test(text);
+
+const AUTH_WAIT_MIN_MINUTES = 5;
+const AUTH_WAIT_MAX_MINUTES = 30;
+const authBackoffMinutes = (attempts) =>
+  Math.min(
+    AUTH_WAIT_MAX_MINUTES,
+    AUTH_WAIT_MIN_MINUTES * 2 ** Math.max(0, (Number(attempts) || 1) - 1)
+  );
+
+const attemptAuthExpired = (e, a) => {
+  try {
+    const fd = fs.openSync(e.logPath, 'r');
+    const { size } = fs.fstatSync(fd);
+    const start = Number.isFinite(a.logOffset) ? Math.max(0, a.logOffset) : Math.max(0, size - 512 * 1024);
+    const length = Math.min(size - start, 512 * 1024);
+    const buffer = Buffer.alloc(length);
+    fs.readSync(fd, buffer, 0, length, start);
+    fs.closeSync(fd);
+    const text = buffer.toString('utf8');
+    return claudeAuthExpired(text) || claudeSubscriptionInactive(text);
+  } catch {
+    return false;
+  }
+};
+
+const reasonOf = (e, a, lost, authExpired = false) => {
   if (lost) return 'lost';
   const code = a.exitCode;
   if (code === 127) return 'program-not-found';
   if (code === 0 || code === null || code === undefined) return null;
+  if (authExpired) return code >= 128 ? 'killed' : 'failed';
   if (code >= 128 && stoppedByUser(a.sessionName || e.options?.sessionName, a.finishedAt)) return null;
   if (code >= 128 || /oom|kill/i.test(a.exitReason || '')) return 'killed';
   if (code !== 0 && code !== null && code !== undefined && a.number > 1) return 'recovery-failed';
@@ -241,8 +300,20 @@ const reasonOf = (e, a, lost) => {
 
 if (PARAMS.mode === 'candidates') {
   const { executions = [] } = listJson(['--list', '--output-format', 'json']);
+  const wanted = PARAMS.ids || [];
+  const wantedHit = (e) =>
+    !wanted.length ||
+    wanted.some((id) =>
+      [e.uuid, e.options?.sessionName, ...(e.options?.sessionNameHistory || [])].some(
+        (n) =>
+          n &&
+          (n === id ||
+            (/^[0-9a-f-]{8,}$/i.test(id) && n.toLowerCase().startsWith(id.toLowerCase())))
+      )
+    );
   const events = [];
   for (const e of executions) {
+    if (!wantedHit(e)) continue;
     if (e.options?.isolated !== 'docker' || e.options?.isolationMode !== 'detached') continue;
     const members = family(e);
     const lost = e.status === 'executing'
@@ -260,7 +331,7 @@ if (PARAMS.mode === 'candidates') {
       // A dead container left on disk is reported whenever it is found.
       const kept = members.some((c) => c.Names === (a.sessionName || e.options?.sessionName) && !isActiveContainer(c));
       if (finished < PARAMS.sinceMs && !kept) continue;
-      const reason = reasonOf(e, a, lost && isCurrent);
+      const reason = reasonOf(e, a, lost && isCurrent, attemptAuthExpired(e, a));
       if (!reason) continue;
       const key = e.uuid + '#' + a.number;
       if (isReported(key)) continue;
@@ -665,10 +736,60 @@ const redactAccounts = (text) => text
   .replace(/\b(user\.email|user\.account_id|account_id|organization_id|workspace_id)=("[^"]*"|\S+)/g, '$1=<redacted>')
   .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)*\.[a-z]{2,}/gi, (m) => /@(users\.noreply\.github\.com|anthropic\.com)$/i.test(m) ? m : '<redacted-email>');
 
+const claudeCredentialFiles = () => [
+  path.join(process.env.HOME || '', '.claude/.hive-mind-auth/claude/.credentials.json'),
+  path.join(process.env.HOME || '', '.claude/.credentials.json'),
+];
+const claudeAuthStatus = () => {
+  for (const file of claudeCredentialFiles()) {
+    try {
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const oauth = data.claudeAiOauth || data;
+      const expiresAt = Number(oauth.expiresAt) || null;
+      const refreshTokenExpiresAt = Number(oauth.refreshTokenExpiresAt) || null;
+      const now = Date.now();
+      const accessValid = expiresAt ? expiresAt > now : false;
+      const refreshValid = refreshTokenExpiresAt ? refreshTokenExpiresAt > now : false;
+      const detail = [
+        expiresAt ? `access token expires ${new Date(expiresAt).toISOString()}` : 'access token expiry unknown',
+        refreshTokenExpiresAt ? `refresh token expires ${new Date(refreshTokenExpiresAt).toISOString()}` : 'refresh token expiry unknown',
+      ].join('; ');
+      return { file, valid: accessValid || refreshValid, expiresAt, refreshTokenExpiresAt, detail };
+    } catch {}
+  }
+  return { file: null, valid: false, expiresAt: null, refreshTokenExpiresAt: null, detail: 'no readable Claude credentials' };
+};
+const claudeAuthWarning = (auth, subscriptionInactive = false) => {
+  if (subscriptionInactive) {
+    return [
+      '> [!WARNING]',
+      '> **Claude subscription access is inactive for this organization.** The agent stopped with `oauth_org_not_allowed`.',
+      `> Credentials: ${auth.detail}. A future token expiry does not make the subscription active.`,
+      '> Pay or renew at https://claude.ai/settings/billing, or ask the organization/workspace admin to enable access; alternatively use an Anthropic API key.',
+      '> Auto-fix waits and retries with exponential backoff: 5, 10, 20, then at most every 30 minutes.',
+    ].join('\n');
+  }
+  if (auth.valid) {
+    return [
+      '> Claude credentials are valid again.',
+      `> ${auth.detail}. The re-login was applied; this attempt ended while they were expired.`,
+    ].join('\n');
+  }
+  return [
+    '> [!WARNING]',
+    '> **Claude re-login required.** The agent could not authenticate: this login reached its time limit and cannot be renewed.',
+    `> Credentials: ${auth.detail}.`,
+    '> Run `claude auth login` to sign in again, or use `claude setup-token` and set `CLAUDE_CODE_OAUTH_TOKEN` for unattended jobs.',
+    '> Auto-fix waits for the re-login and retries with exponential backoff: 5, 10, 20, then at most every 30 minutes.',
+  ].join('\n');
+};
+
 const signatureOf = (ev, log, f, window = null, classifier = null) => {
   if (ev.exitCode === 127 && /^\s*\/[\w-]+\s/.test(ev.command || '')) return 'alias-127';
   if (/no rollout found for thread id/i.test(log)) return 'codex-no-rollout';
   if (/CODEX execution failed with Sanitization failed; output was blocked\./.test(log)) return 'tool-sanitization';
+  if (claudeSubscriptionInactive(log)) return 'claude-subscription-inactive';
+  if (claudeAuthExpired(log)) return 'claude-auth-expired';
   // The agent finished (result event), its CLI did not exit within the close
   // timeout, and the SIGTERM exit code turned the run into a failure.
   if (ev.reason === 'failed' && /Result event received/.test(log) && /Stream timeout/.test(log) && /failed with exit code 143/.test(log)) return 'stream-close-timeout';
@@ -737,6 +858,8 @@ const TITLES = {
   'codex-max-output-tokens': 'Codex stopped at the max output token limit',
   'tool-content-policy': 'Codex stopped by the content policy',
   'tool-sanitization': 'Codex output blocked by the sanitizer',
+  'claude-auth-expired': 'Claude authentication expired — re-login required',
+  'claude-subscription-inactive': 'Claude subscription access inactive — billing or admin action required',
   'tool-failure': 'Task failed in the AI tool',
   failed: 'Task failed',
 };
@@ -754,6 +877,7 @@ const allExecutions = () => {
 };
 
 const analyze = async (ev) => {
+  progress(`analyzing ${ev.key} (${ev.url || ev.sessionName || ev.uuid})`);
   let status = null;
   try {
     status = listJson(['--status', ev.uuid, '--output-format', 'json']);
@@ -790,7 +914,9 @@ const analyze = async (ev) => {
   const recovered = recoveryOutcome(ev, later, otherAttempts);
   const duplicates = concurrent.map(({ e, a, window }) => `\`${e.uuid}\` attempt ${a.number} ${new Date(window.start).toISOString()} → ${new Date(window.end).toISOString()}, exit ${a.exitCode ?? '?'}`);
   const classifier = await loadClassifier();
-  return { status, f, tail, window: tail, docker, recovery, memory, footer, attempts, recovered: recovered + (duplicates.length ? '; **another execution of the same task overlapped this attempt: ' + duplicates.join('; ') + '**' : ''), log: tail.text, signature: signatureOf(ev, tail.text, f, tail, classifier) };
+  const signature = signatureOf(ev, tail.text, f, tail, classifier);
+  progress(`analyzed ${ev.key}: ${signature}`);
+  return { status, f, tail, window: tail, docker, recovery, memory, footer, attempts, recovered: recovered + (duplicates.length ? '; **another execution of the same task overlapped this attempt: ' + duplicates.join('; ') + '**' : ''), log: tail.text, signature };
 };
 
 const section = (ev, a, links) => {
@@ -1019,10 +1145,12 @@ const uploadEvidence = async (ev, a) => {
   const dockerStream = fs.existsSync(dockerFile) ? await upload(dockerFile, `${ev.url || ev.sessionName} execution ${ev.uuid} attempt ${ev.attempt} Docker stream`, null) : null;
   return { bundle, dockerStream, manifest: bundle, files };
 };
+progress(`analyzing ${PARAMS.events.length} attempt(s)`);
 const analyzed = await Promise.all(PARAMS.events.map(async (ev) => ({ ev, a: await analyze(ev) })));
 const groups = new Map();
 for (const item of analyzed) {
   let url;
+  progress(`checking GitHub for an existing report: ${item.ev.key}`);
   try {
     url = reportedOnGitHub(item.ev);
   } catch (error) {
@@ -1055,6 +1183,7 @@ const installedReleasedAt = () => {
 let botLogUrl;
 const botLog = botLogForUpload();
 for (const [signature, items] of [...groups].slice(0, PARAMS.maxReports)) {
+  progress(`reporting ${signature} (${items.length} attempt(s))`);
   try {
     let target = null;
     let related = null;
@@ -1083,9 +1212,13 @@ for (const [signature, items] of [...groups].slice(0, PARAMS.maxReports)) {
       a.evidence = evidence;
       sections.push(section(ev, a, { log, evidence: evidence.bundle, dockerStream: evidence.dockerStream, manifest: evidence.manifest }));
     }
+    const subscriptionInactive = signature === 'claude-subscription-inactive';
+    const auth = ['claude-auth-expired', 'claude-subscription-inactive'].includes(signature) ? claudeAuthStatus() : null;
+    if (auth) noteAuthFailure(items[0].ev, auth, subscriptionInactive);
     const intro = [
       target ? `auto-fix found ${items.length} more task attempt(s) with this signature.` : `auto-fix found ${items.length} task attempt(s) that died with signature **${signature}**.`,
       related ? `\nThe known issue ${related} is closed; this may be a regression.` : '',
+      auth ? '\n' + claudeAuthWarning(auth, subscriptionInactive) : '',
       '',
       `Versions: hive-mind ${hiveVersion}, start-command ${startVersion}. Host now: ${system.diskFree ? gb(system.diskFree) + ' disk free of ' + gb(system.diskTotal) : '?'}, ${system.memAvailable ? gb(system.memAvailable) + ' memory available of ' + gb(system.memTotal) : '?'}, load ${system.load || '?'}, Docker live-restore ${system.liveRestore || '?'}.`,
       botLogUrl ? `\nBot log: ${botLogUrl}` : '',
@@ -1097,7 +1230,8 @@ for (const [signature, items] of [...groups].slice(0, PARAMS.maxReports)) {
       fs.mkdirSync('/tmp/auto-fix', { recursive: true });
       const preview = '/tmp/auto-fix/report-preview-' + signature + '.md';
       fs.writeFileSync(preview, (target ? `<!-- comment on #${target} -->\n` : `<!-- new issue: ${title} -->\n`) + body);
-      results.push({ signature, keys, action: target ? 'would comment on #' + target : 'would create issue', preview });
+      results.push({ signature, keys, action: target ? 'would comment on #' + target : 'would create issue', preview, auth: auth ? (subscriptionInactive ? 'subscription inactive' : auth.valid ? 'credentials valid' : 'relogin required') : undefined });
+      progress(`wrote preview for ${signature}: ${preview}`);
       continue;
     }
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'af-report-')), 'body.md');
@@ -1111,9 +1245,12 @@ for (const [signature, items] of [...groups].slice(0, PARAMS.maxReports)) {
     const number = target || Number((/\/issues\/(\d+)/.exec(url || '') || [])[1]) || null;
     if (number) markBug(number);
     for (const key of keys) markReported(key, { url, at: new Date().toISOString() });
-    results.push({ signature, keys, action: target ? 'commented on #' + target : 'created issue', url });
+    results.push({ signature, keys, action: target ? 'commented on #' + target : 'created issue', url, auth: auth ? (subscriptionInactive ? 'subscription inactive' : auth.valid ? 'credentials valid' : 'relogin required') : undefined });
+    progress(`reported ${signature}: ${url || (target ? 'commented on #' + target : 'created issue')}`);
   } catch (error) {
-    errors.push(signature + ': ' + (error.message || String(error)).split('\n')[0]);
+    const message = signature + ': ' + (error.message || String(error)).split('\n')[0];
+    errors.push(message);
+    progress(`report failed: ${message}`);
   }
 }
 for (const [signature, items] of [...groups].slice(PARAMS.maxReports)) {
@@ -1123,5 +1260,6 @@ if (!PARAMS.dry) {
   fs.mkdirSync(path.dirname(STATE), { recursive: true });
   fs.writeFileSync(STATE, JSON.stringify(state, null, 1));
 }
+progress(`report complete: ${results.length} result(s), ${errors.length} error(s)`);
 console.log('AF_JSON:' + JSON.stringify({ results, errors }));
 }

@@ -10,12 +10,23 @@ const source = fs.readFileSync(new URL('./report.mjs', import.meta.url), 'utf8')
 const start = source.indexOf('// --- report-logic:start ---');
 const end = source.indexOf('// --- report-logic:end ---');
 assert.ok(start >= 0 && end > start);
-const logic = source.slice(start, end)
+const early = source.slice(source.indexOf('const claudeAuthExpired'), source.indexOf('const attemptAuthExpired'));
+const logic = early + source.slice(start, end)
   .replace('// --- report-logic:start ---', '')
   .replace('// --- report-logic:end ---', '');
 const context = vm.createContext({ crypto, fs, Buffer, console });
-vm.runInContext(`${logic}\nglobalThis.logic = { readWindow, compareDocker, attemptWindow, overlaps, localFailureSignature, dockerLinesForAttempt, recoveryOutcome };`, context);
-const { readWindow, compareDocker, attemptWindow, overlaps, localFailureSignature, dockerLinesForAttempt, recoveryOutcome } = context.logic;
+vm.runInContext(`${logic}\nglobalThis.logic = { readWindow, compareDocker, attemptWindow, overlaps, localFailureSignature, claudeAuthExpired, claudeSubscriptionInactive, authBackoffMinutes, dockerLinesForAttempt, recoveryOutcome };`, context);
+const { readWindow, compareDocker, attemptWindow, overlaps, localFailureSignature, claudeAuthExpired, claudeSubscriptionInactive, authBackoffMinutes, dockerLinesForAttempt, recoveryOutcome } = context.logic;
+
+const authSource =
+  source.slice(source.indexOf('const noteAuthFailure'), source.indexOf('const listJson')) +
+  source.slice(source.indexOf('const claudeAuthWarning'), source.indexOf('const signatureOf'));
+const authContext = vm.createContext({ console });
+vm.runInContext(
+  `${early}\nconst state = { reported: {} };\n${authSource}\nglobalThis.authLogic = { noteAuthFailure, state, claudeAuthWarning };`,
+  authContext
+);
+const { noteAuthFailure, state: authState, claudeAuthWarning } = authContext.authLogic;
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'report-logic-'));
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
@@ -89,6 +100,42 @@ test('terminal verdicts become distinct signatures', () => {
   assert.equal(localFailureSignature('❌ The AI session failed and `--codex` stopped (tool_failure).\n   Incomplete response returned, reason: max_output_tokens\n❌ AI session failed (tool_failure)\n'), 'codex-max-output-tokens');
   assert.equal(localFailureSignature('❌ CODEX execution failed with This content was flagged for possible cybersecurity risk.\n'), 'tool-content-policy');
   assert.equal(localFailureSignature('some ordinary output\n'), null);
+});
+
+test('Claude auth expiry is recognized and backs off from 5 to 30 minutes', () => {
+  assert.equal(claudeAuthExpired('Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again.'), true);
+  assert.equal(claudeAuthExpired('Authentication expired — re-login required'), true);
+  assert.equal(claudeAuthExpired('{"error":"authentication_failed"} from claude'), true);
+  assert.equal(claudeAuthExpired('ordinary output'), false);
+  assert.equal(claudeSubscriptionInactive('CLAUDE stopped: Subscription access is inactive for this organization [oauth_org_not_allowed]'), true);
+  assert.equal(claudeSubscriptionInactive('ordinary output'), false);
+  assert.equal(authBackoffMinutes(1), 5);
+  assert.equal(authBackoffMinutes(2), 10);
+  assert.equal(authBackoffMinutes(3), 20);
+  assert.equal(authBackoffMinutes(4), 30);
+  assert.equal(authBackoffMinutes(20), 30);
+});
+
+test('Claude auth failures record exponential backoff until credentials are valid', () => {
+  const expired = { valid: false, expiresAt: Date.now() + 1000, refreshTokenExpiresAt: null, detail: 'test expiry' };
+  noteAuthFailure({ key: 'uuid#1', url: 'https://github.com/o/r/issues/1' }, expired);
+  assert.equal(authState.authWait.claude.attempts, 1);
+  const first = Date.parse(authState.authWait.claude.nextAttemptAt);
+  assert.ok(first > Date.now() + 4 * 60000 && first <= Date.now() + 5 * 60000);
+  noteAuthFailure({ key: 'uuid#1', url: 'https://github.com/o/r/issues/1' }, expired);
+  assert.equal(authState.authWait.claude.attempts, 1);
+  authState.authWait.claude.nextAttemptAt = new Date(Date.now() - 1000).toISOString();
+  noteAuthFailure({ key: 'uuid#1', url: 'https://github.com/o/r/issues/1' }, expired);
+  assert.equal(authState.authWait.claude.attempts, 2);
+  const second = Date.parse(authState.authWait.claude.nextAttemptAt);
+  assert.ok(second > Date.now() + 9 * 60000 && second <= Date.now() + 10 * 60000);
+  noteAuthFailure({ key: 'uuid#1', url: 'https://github.com/o/r/issues/1' }, { ...expired, valid: true });
+  assert.equal(authState.authWait.claude, undefined);
+  assert.match(claudeAuthWarning(expired), /Claude re-login required/);
+  assert.match(claudeAuthWarning({ ...expired, valid: true }), /Claude credentials are valid again/);
+  noteAuthFailure({ key: 'uuid#2', url: 'https://github.com/o/r/issues/2' }, { ...expired, valid: true }, true);
+  assert.equal(authState.authWait.claude.subscriptionInactive, true);
+  assert.match(claudeAuthWarning({ ...expired, valid: true }, true), /Claude subscription access is inactive/);
 });
 
 test('concurrency uses actual windows and excludes boundary touching', () => {
