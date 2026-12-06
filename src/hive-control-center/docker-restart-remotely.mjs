@@ -267,6 +267,8 @@ await dockerSh('gemini --version', { ignoreErrors: true });
 nextStep('Writing bot start script');
 const botStartScript = `#!/bin/bash
 source ~/.bashrc
+# Run stock Codex through Hive Mind's supported admission path; no source patch.
+export HIVE_MIND_ALLOW_STOCK_CODEX=1
 # Append: the log of the run before a crash or restart is evidence for recovery.
 while true; do
   echo ">>> Starting hive-telegram-bot..."
@@ -307,7 +309,7 @@ const MOUNTS = [
   '-v /root/.hive-mind/claude.json:/home/box/.claude.json',
   '-v /root/.hive-mind/gh:/home/box/.config/gh',
 ].join(' ');
-await ssh(`docker run -dit --user box --name ${CONTAINER} --restart unless-stopped ${MOUNTS} ${CONTAINER}-configured bash -l -c 'bash /home/box/start-bot.sh'`);
+await ssh(`docker run -dit --user box --name ${CONTAINER} --restart unless-stopped ${MOUNTS} -e HIVE_MIND_ALLOW_STOCK_CODEX=1 ${CONTAINER}-configured bash -l -c 'bash /home/box/start-bot.sh'`);
 
 nextStep('Verifying final container is running');
 const finalStatus = await getContainerStatus();

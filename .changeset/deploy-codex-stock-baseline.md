@@ -2,4 +2,4 @@
 '@link-assistant/hive-mind-control-center': patch
 ---
 
-Pin Codex to the stock-skill baseline bundled by hive-mind and reset the persistent stock-skills tree during Docker deployment so the bot does not crash-loop with `CodexStockBaselineError`.
+Install the latest stock `@openai/codex` unmodified and run it through Hive Mind's `HIVE_MIND_ALLOW_STOCK_CODEX=1` admission path instead of deploy-time source rewrites or a pinned 0.164.0 build.
