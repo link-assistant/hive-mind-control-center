@@ -2678,6 +2678,22 @@ nextStep('Running deploy-docker.mjs on server');
 console.log('>>> ⏳ This is the long step: the remote script pulls/updates the ~33 GB image,');
 console.log('>>>    rebuilds the bot container, and waits for it to start. Its own Step N: lines');
 console.log('>>>    stream below in real time. Expect several minutes; no output gap = it is working.');
+// Keep every MTProxy flag behind --mtproxy. MTPROXY_MSS and MTPROXY_WORKERS have
+// non-empty defaults, so including them unconditionally made a plain
+// `./deploy-remote-docker.mjs` look like an MTProxy deploy and broke the
+// documented no-option path.
+const mtproxyArgs = config.mtproxy ? [
+  '--mtproxy',
+  config.mtproxyUpdate ? '--mtproxy-update' : '',
+  config.verifyMtproxy ? '--verify-mtproxy' : '',
+  `--mtproxy-engine ${MTPROXY_ENGINE}`,
+  `--mtproxy-port ${MTPROXY_PORT}`,
+  config.mtproxyMss ? `--mtproxy-mss ${JSON.stringify(config.mtproxyMss)}` : '',
+  config.mtproxyWorkers ? `--mtproxy-workers ${JSON.stringify(config.mtproxyWorkers)}` : '',
+  config.mtproxyImage ? `--mtproxy-image ${JSON.stringify(config.mtproxyImage)}` : '',
+  config.mtproxyClassicImage ? `--mtproxy-classic-image ${JSON.stringify(config.mtproxyClassicImage)}` : '',
+  config.mtproxyFrontingHost ? `--mtproxy-fronting-host ${JSON.stringify(config.mtproxyFrontingHost)}` : '',
+] : [];
 const remoteArgs = [
   `--image-variant ${config.imageVariant}`,
   `--isolation-mode ${config.isolationMode}`,
@@ -2685,16 +2701,7 @@ const remoteArgs = [
   config.resetDocker ? '--reset-docker' : '',
   config.keepInactiveVariant ? '--keep-inactive-variant' : '',
   config.interactiveLogin ? '--interactive-login' : '',
-  config.mtproxy ? '--mtproxy' : '',
-  config.mtproxyUpdate ? '--mtproxy-update' : '',
-  config.verifyMtproxy ? '--verify-mtproxy' : '',
-  config.mtproxy ? `--mtproxy-engine ${MTPROXY_ENGINE}` : '',
-  config.mtproxy ? `--mtproxy-port ${MTPROXY_PORT}` : '',
-  config.mtproxyMss ? `--mtproxy-mss ${JSON.stringify(config.mtproxyMss)}` : '',
-  config.mtproxyWorkers ? `--mtproxy-workers ${JSON.stringify(config.mtproxyWorkers)}` : '',
-  config.mtproxyImage ? `--mtproxy-image ${JSON.stringify(config.mtproxyImage)}` : '',
-  config.mtproxyClassicImage ? `--mtproxy-classic-image ${JSON.stringify(config.mtproxyClassicImage)}` : '',
-  config.mtproxyFrontingHost ? `--mtproxy-fronting-host ${JSON.stringify(config.mtproxyFrontingHost)}` : '',
+  ...mtproxyArgs,
 ].filter(Boolean).join(' ');
 // Run the remote deploy with a pseudo-TTY (ssh -tt). Without a TTY, sshd does
 // NOT reliably signal the remote node process when this ssh client goes away

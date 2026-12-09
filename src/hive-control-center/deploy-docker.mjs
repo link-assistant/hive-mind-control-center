@@ -1492,7 +1492,17 @@ await run(`docker exec ${VARIANT.execUserFlag} ${CONTAINER} bash -l -c "curl -fs
 await dockerSh('bun install -g @openai/codex@latest');
 
 nextStep('Verifying stock Codex runtime');
-const codexRuntimeResult = await dockerSh('codex --version && readlink -f "$(command -v codex)"', { ignoreErrors: true });
+// Hive Mind 2.52+ installs a small launcher at ~/.local/bin/codex that delegates
+// to the real @openai/codex package in ~/.bun/bin when stock mode is enabled.
+// Check both the launcher and its underlying package instead of requiring the
+// launcher itself to be a symlink into node_modules.
+const codexRuntimeResult = await dockerSh(
+  'HIVE_MIND_ALLOW_STOCK_CODEX=1 codex --version; ' +
+  'printf "CODEX_CMD=%s\\n" "$(command -v codex)"; ' +
+  'printf "CODEX_REAL=%s\\n" "$(readlink -f "$(command -v codex)")"; ' +
+  'printf "BUN_CODEX_REAL=%s\\n" "$(readlink -f /home/box/.bun/bin/codex 2>/dev/null || true)"',
+  { ignoreErrors: true }
+);
 const codexRuntimeOutput = `${codexRuntimeResult?.stdout || ''}\n${codexRuntimeResult?.stderr || ''}`.trim();
 console.log(codexRuntimeOutput || '(no Codex runtime output)');
 const codexVersionMatch = codexRuntimeOutput.match(/codex-cli\s+(\d+)\.(\d+)\.(\d+)/);
@@ -1505,11 +1515,16 @@ if (codexMajor === 0 && codexMinor < 167) {
   console.error(`>>> ERROR: stock Codex ${codexVersionMatch[1]}.${codexVersionMatch[2]}.${codexVersionMatch[3]} is too old; Hive Mind requires >= 0.167.0 for shared auth locks`);
   process.exit(1);
 }
-if (codexRuntimeOutput.includes('.hive-native-codex-') || !codexRuntimeOutput.includes('/@openai/codex/')) {
-  console.error('>>> ERROR: codex does not resolve to the stock @openai/codex package');
+const codexRealPath = codexRuntimeOutput.match(/^CODEX_REAL=(.*)$/m)?.[1]?.trim() || '';
+const bunCodexRealPath = codexRuntimeOutput.match(/^BUN_CODEX_REAL=(.*)$/m)?.[1]?.trim() || '';
+const resolvedCodexPaths = [codexRealPath, bunCodexRealPath].filter(Boolean);
+const nativeCodexPath = resolvedCodexPaths.find((p) => p.includes('.hive-native'));
+const stockCodexPath = resolvedCodexPaths.find((p) => /\/@openai\/codex(?:\/|-)/.test(p));
+if (nativeCodexPath || !stockCodexPath) {
+  console.error(`>>> ERROR: codex does not resolve to stock @openai/codex (codex=${codexRealPath || '?'}, bun=${bunCodexRealPath || '?'})`);
   process.exit(1);
 }
-console.log(`>>> stock Codex ${codexVersionMatch[1]}.${codexVersionMatch[2]}.${codexVersionMatch[3]} verified`);
+console.log(`>>> stock Codex ${codexVersionMatch[1]}.${codexVersionMatch[2]}.${codexVersionMatch[3]} verified via ${stockCodexPath}`);
 
 nextStep('Verifying claude-code version after installation');
 await dockerSh('claude --version');
