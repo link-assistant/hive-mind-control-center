@@ -54,6 +54,14 @@ if (!fs.existsSync(`${DSS}/bin/dss.js`)) {
   fs.rmSync(tgz, { force: true });
   if (x.code !== 0) throw new Error('dss extract failed: ' + x.err);
 }
+// Newer dss releases use small npm dependencies. Install them from the checked
+// tarball's package.json with scripts disabled: dss must stay reproducible and
+// must never run an install hook as root.
+if (!fs.existsSync(`${DSS}/.deps-installed`)) {
+  const install = run('npm', ['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: DSS, timeout: 300000 });
+  if (install.code !== 0) throw new Error('dss dependency install failed: ' + (install.err.split('\n').filter(Boolean).pop() || 'exit ' + install.code));
+  fs.writeFileSync(`${DSS}/.deps-installed`, PARAMS.version + '\n', { mode: 0o600 });
+}
 
 // dss with a memory guard and a hard timeout; resolves with its stdout.
 // `env` reaches only the process started here: for the host dss run a dead

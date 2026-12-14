@@ -15,8 +15,8 @@ const logic = early + source.slice(start, end)
   .replace('// --- report-logic:start ---', '')
   .replace('// --- report-logic:end ---', '');
 const context = vm.createContext({ crypto, fs, Buffer, console });
-vm.runInContext(`${logic}\nglobalThis.logic = { readWindow, compareDocker, attemptWindow, overlaps, localFailureSignature, claudeAuthExpired, claudeSubscriptionInactive, authBackoffMinutes, dockerLinesForAttempt, recoveryOutcome };`, context);
-const { readWindow, compareDocker, attemptWindow, overlaps, localFailureSignature, claudeAuthExpired, claudeSubscriptionInactive, authBackoffMinutes, dockerLinesForAttempt, recoveryOutcome } = context.logic;
+vm.runInContext(`${logic}\nglobalThis.logic = { readWindow, compareDocker, attemptWindow, overlaps, localFailureSignature, failureMessageOf, normalizeFailureMessage, failureMessageCandidates, claudeAuthExpired, claudeSubscriptionInactive, authBackoffMinutes, dockerLinesForAttempt, recoveryOutcome };`, context);
+const { readWindow, compareDocker, attemptWindow, overlaps, localFailureSignature, failureMessageOf, normalizeFailureMessage, failureMessageCandidates, claudeAuthExpired, claudeSubscriptionInactive, authBackoffMinutes, dockerLinesForAttempt, recoveryOutcome } = context.logic;
 
 const authSource =
   source.slice(source.indexOf('const noteAuthFailure'), source.indexOf('const listJson')) +
@@ -100,6 +100,70 @@ test('terminal verdicts become distinct signatures', () => {
   assert.equal(localFailureSignature('❌ The AI session failed and `--codex` stopped (tool_failure).\n   Incomplete response returned, reason: max_output_tokens\n❌ AI session failed (tool_failure)\n'), 'codex-max-output-tokens');
   assert.equal(localFailureSignature('❌ CODEX execution failed with This content was flagged for possible cybersecurity risk.\n'), 'tool-content-policy');
   assert.equal(localFailureSignature('some ordinary output\n'), null);
+});
+
+test('different failure messages get different report keys', () => {
+  const empty = failureMessageOf('❌ Repository setup failed - empty repository\n');
+  const permission = failureMessageOf('❌ Permission check failed\n');
+  assert.ok(empty.key);
+  assert.ok(permission.key);
+  assert.notEqual(empty.key, permission.key);
+  assert.match(empty.original, /empty repository/);
+  assert.match(permission.original, /Permission check failed/);
+});
+
+test('the same failure message with different context shares one report key', () => {
+  const one = failureMessageOf(
+    '❌ Error: failed to clone https://github.com/acme/one into /home/box/work/one ' +
+      '00000000-0000-4000-8000-000000000001\n'
+  );
+  const two = failureMessageOf(
+    'Error: failed to clone https://github.com/acme/two into /home/box/work/two ' +
+      '11111111-1111-4111-8111-111111111111\n'
+  );
+  assert.ok(one.key);
+  assert.equal(one.key, two.key);
+  assert.equal(one.display, two.display);
+});
+
+test('wrapped forms of the same error share one report key', () => {
+  const verdict = failureMessageOf('❌ Repository has uncommitted changes after clone: mvnw.cmd\n');
+  const detail = failureMessageOf('Error: Repository has uncommitted changes after clone: mvnw.cmd\n');
+  assert.ok(verdict.key);
+  assert.equal(verdict.key, detail.key);
+});
+
+test('post-mortem placeholders are not failure messages', () => {
+  assert.equal(failureMessageOf('Error:      (none)\n').original, '');
+  assert.equal(failureMessageCandidates('Error:      (none)\n'), '');
+});
+
+test('Codex authentication failures keep the actionable error, not (none)', () => {
+  const text = [
+    'Error:      (none)',
+    '❌ Error executing Codex command: Codex authentication failed - 401 Unauthorized. Please run: codex login',
+    '❌ Authentication error',
+  ].join('\n');
+  const one = failureMessageOf(text);
+  const two = failureMessageOf(text.replace('401 Unauthorized', '401 Unauthorized (request id: abc)'));
+  assert.equal(one.original, 'Codex authentication failed - 401 Unauthorized. Please run: codex login');
+  assert.ok(one.key);
+  assert.notEqual(one.key, two.key);
+});
+
+test('generic terminal lines fall back to the signature', () => {
+  const generic = failureMessageOf('ordinary output\n❌ Error occurred\n❌ Error: solve exited with code 1\n');
+  assert.equal(generic.original, '');
+  assert.equal(generic.key, '');
+  assert.equal(failureMessageCandidates('❌ AI session failed (tool_failure)\n'), '');
+});
+
+test('a specific error wins over a generic terminal line', () => {
+  const message = failureMessageOf(
+    '❌ Error occurred\nError executing command: ENOENT: no such file or directory, open \'/home/box/work/file\'\n❌ Error occurred\n'
+  );
+  assert.match(message.original, /ENOENT/);
+  assert.equal(normalizeFailureMessage(message.original), 'enoent: no such file or directory, open \'<path>\'');
 });
 
 test('Claude auth expiry is recognized and backs off from 5 to 30 minutes', () => {

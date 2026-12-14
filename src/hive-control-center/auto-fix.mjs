@@ -58,7 +58,8 @@
 //      its writable-layer size, memory limit, uncommitted and unpushed Git
 //      work (a stopped container is mounted read-only, never started),
 //      whether a later attempt recovered it, and the bot log lines for it.
-//      One issue or comment per failure signature; known issues get comments
+//      One issue or comment per unique failure message (signature fallback);
+//      known issues get comments
 //      (a closed one gets a new issue that references it). Already reported
 //      attempts are skipped: a state file in the bot container and a GitHub
 //      search for the execution UUID. Logs, and the bot log once per run, are
@@ -431,7 +432,7 @@ const config = makeConfig({
         type: 'number',
         default: 5,
         description:
-          'At most this many issues/comments per run (one per failure signature)',
+          'At most this many issues/comments per run (one per unique failure message or signature)',
       })
       .option('report-only', {
         type: 'array',
@@ -1369,11 +1370,11 @@ const checkTasks = async ({
 // disk-space-saviour, pinned: the tarball's npm integrity is checked on the
 // server before it runs as root.
 const DSS = {
-  version: '0.17.0',
+  version: '0.37.0',
   tarballUrl:
-    'https://registry.npmjs.org/disk-space-saviour/-/disk-space-saviour-0.17.0.tgz',
+    'https://registry.npmjs.org/disk-space-saviour/-/disk-space-saviour-0.37.0.tgz',
   integrity:
-    'sha512-tpwpyMkf7W9Ug8egqUY/HWnX+JUd2hNYn9NeJDxKdne5BW/VtOdV5bKC2/ibtU+mFO/Mziid2AcQ75XDzVXvBA==',
+    'sha512-/01vG4uXaNu/Nflrv8P5vyn36Axs0RdbWZw1fr4PDgWGSustYg1B1uwv1hBixOBjNQDLHHEqsBbQ2mW3xhvYXA==',
 };
 
 // Dead tasks -> hive-mind issues. The facts only the host has (journal, the

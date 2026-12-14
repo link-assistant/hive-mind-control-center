@@ -20,7 +20,8 @@
 // (`$ --status`, the end of its start-command log, hive-mind recovery and
 // lifecycle lines, Docker's own log, the kernel and daemon journal, the work
 // left in its Git work dirs) and given a signature. One issue or comment is
-// written per signature:
+// written per unique normalized failure message (falling back to the signature
+// when no message can be read), so different errors never share an issue:
 //   - an attempt already reported (the local state file, or its execution UUID
 //     found by a GitHub search of issue bodies and comments) is skipped;
 //   - a signature of a known open issue gets a comment there; a closed one
@@ -710,6 +711,94 @@ const localFailureSignature = (text) => {
   return null;
 };
 
+// A report is grouped by the failure's own message, not only by the broad
+// signature: two different errors must not share an issue. Context that does
+// not change the error (UUIDs, paths, URLs, timestamps, account ids) is
+// normalized away so the same message from different tasks can still share one
+// report. `key` is empty when no specific message can be read; callers then
+// fall back to the signature.
+const failureMessageCandidates = (text) => {
+  const lines = normalizeSolverText(text).split('\n');
+  const candidates = [];
+  for (const raw of lines.slice(-4000)) {
+    let line = raw.replace(/\x1b\[[0-9;]*m/g, '').trim();
+    if (!line || /^\s*[{\[]/.test(line) || /^"[A-Za-z_]+"\s*:/.test(line)) continue;
+    let score = 0;
+    let message = line;
+    if (line.startsWith('❌ ')) {
+      message = line.slice(2).trim();
+      score = 2;
+    }
+    if (/^Error: solve exited with code \d+$/i.test(message)) continue;
+    if (/^Error occurred$/i.test(message)) continue;
+    if (/^AI session failed \(tool_failure\)$/i.test(message)) continue;
+    if (/^The AI session failed and .+ stopped \(tool_failure\)\.$/i.test(message)) continue;
+    if (/^Error(?: executing command)?: /i.test(message)) {
+      score = 3;
+      message = message.replace(/^Error(?: executing command)?: /i, '');
+    }
+    if (/^Error executing .+ command: /i.test(message)) {
+      score = 4;
+      message = message.replace(/^Error executing .+ command: /i, '');
+    }
+    if (/^(?:TypeError|ReferenceError|SyntaxError|RangeError): /i.test(message)) score = 4;
+    if (score === 0 && /\b(?:error|failed|failure|fatal|exception|cannot|unable|denied|timed out|timeout|ENOENT|EACCES|EPERM|ENOSPC|out of memory|heap limit|exit code [1-9]\d*)\b/i.test(message)) score = 1;
+    if (/^CODEX execution failed with (?:Incomplete response returned, reason: max_output_tokens|This content was flagged for possible cybersecurity risk\.)/i.test(message)) {
+      score = 5;
+      message = message.replace(/^CODEX execution failed with /i, '');
+    } else if (/^CLAUDE stopped: /i.test(message)) {
+      score = 5;
+      message = message.replace(/^CLAUDE stopped: /i, '');
+    } else if (/^Failed to authenticate: /i.test(message)) {
+      score = 5;
+      message = message.replace(/^Failed to authenticate: /i, '');
+    } else if (/^Codex authentication failed/i.test(message)) {
+      score = 5;
+    } else if (/Authentication expired/i.test(message)) {
+      score = 5;
+      message = message.replace(/^.*?(?=Authentication expired)/i, '');
+    } else if (/^(?:Subscription access is inactive|Permission check failed|Repository setup failed|Empty repository|No progress between sessions|Same CI failure repeated|Auto-restart limit reached|No rollout found for thread id|Sanitization failed; output was blocked)/i.test(message)) {
+      score = 5;
+    }
+    message = message.trim();
+    if (/^\(?\s*(?:none|n\/a|null|undefined)\s*\)?$/i.test(message)) continue;
+    if (!message || score === 0) continue;
+    candidates.push({ score, message });
+  }
+  let best = null;
+  for (const candidate of candidates) if (!best || candidate.score >= best.score) best = candidate;
+  return best?.message || '';
+};
+
+const normalizeFailureMessage = (message, lowercase = true) => {
+  const normalized = message
+    .replace(/\x1b\[[0-9;]*m/g, '')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>')
+    .replace(/\b[0-9a-f]{12,}\b/gi, '<hex>')
+    .replace(/\b\d{4}-\d\d-\d\dT[\d:.]+Z\b/g, '<time>')
+    .replace(/\b(?:20\d\d[-/]\d\d[-/]\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?)\b/g, '<time>')
+    .replace(/https?:\/\/\S+/gi, '<url>')
+    .replace(/\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b/gi, '<email>')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b/g, '<token>')
+    .replace(/(^|[\s'"(])(?:~|\.{1,2})?\/[^\s'")]+/g, '$1<path>')
+    .replace(/(^|[\s'"(])[A-Za-z]:\\[^\s'")]+/g, '$1<path>')
+    .replace(/\b(?:PR|Issue|pr|issue)\s*#?\d+\b/g, '<ref>')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return lowercase ? normalized.toLowerCase() : normalized;
+};
+
+const failureMessageOf = (text) => {
+  const original = failureMessageCandidates(text);
+  const normalized = original ? normalizeFailureMessage(original) : '';
+  return {
+    original: original.length > 160 ? original.slice(0, 160) + ' …' : original,
+    display: original.length > 120 ? normalizeFailureMessage(original, false).slice(0, 120) + ' …' : normalizeFailureMessage(original, false),
+    normalized,
+    key: normalized ? shortHash(normalized) : '',
+  };
+};
+
 // --- report-logic:end ---
 
 const loadClassifier = async () => {
@@ -834,6 +923,13 @@ const KNOWN = {
   'host-reset': 3533,
   'stream-close-timeout': 3015,
 };
+// Known issues describe one failure, so a group may use one only when its
+// message still matches that failure. A different message under the same broad
+// signature gets its own issue instead of being folded into the known one.
+const KNOWN_MESSAGES = {
+  'codex-no-rollout': /no rollout found for thread id/i,
+  'stream-close-timeout': /stream timeout|exit code 143/i,
+};
 const TITLES = {
   'alias-127': 'Kill recovery ran a Telegram alias as the program (exit 127)',
   'codex-no-rollout': 'Codex task could not be resumed: no rollout found for thread id',
@@ -915,8 +1011,10 @@ const analyze = async (ev) => {
   const duplicates = concurrent.map(({ e, a, window }) => `\`${e.uuid}\` attempt ${a.number} ${new Date(window.start).toISOString()} → ${new Date(window.end).toISOString()}, exit ${a.exitCode ?? '?'}`);
   const classifier = await loadClassifier();
   const signature = signatureOf(ev, tail.text, f, tail, classifier);
-  progress(`analyzed ${ev.key}: ${signature}`);
-  return { status, f, tail, window: tail, docker, recovery, memory, footer, attempts, recovered: recovered + (duplicates.length ? '; **another execution of the same task overlapped this attempt: ' + duplicates.join('; ') + '**' : ''), log: tail.text, signature };
+  const message = failureMessageOf(tail.text);
+  const groupKey = message.key ? 'message:' + message.key : 'signature:' + signature;
+  progress(`analyzed ${ev.key}: ${signature}${message.original ? ' — ' + message.original : ''}`);
+  return { status, f, tail, window: tail, docker, recovery, memory, footer, attempts, recovered: recovered + (duplicates.length ? '; **another execution of the same task overlapped this attempt: ' + duplicates.join('; ') + '**' : ''), log: tail.text, signature, message, groupKey };
 };
 
 const section = (ev, a, links) => {
@@ -1163,8 +1261,18 @@ for (const item of analyzed) {
     results.push({ signature: item.a.signature, keys: [item.ev.key], action: 'already reported', url });
     continue;
   }
-  if (!groups.has(item.a.signature)) groups.set(item.a.signature, []);
-  groups.get(item.a.signature).push(item);
+  if (!groups.has(item.a.groupKey)) {
+    groups.set(item.a.groupKey, {
+      signature: item.a.signature,
+      signatures: new Set(),
+      messages: new Set(),
+      items: [],
+    });
+  }
+  const group = groups.get(item.a.groupKey);
+  group.signatures.add(item.a.signature);
+  if (item.a.message.original) group.messages.add(item.a.message.original);
+  group.items.push(item);
 }
 
 // When the installed hive-mind was released (null when unknown, e.g. a test repo).
@@ -1182,13 +1290,20 @@ const installedReleasedAt = () => {
 
 let botLogUrl;
 const botLog = botLogForUpload();
-for (const [signature, items] of [...groups].slice(0, PARAMS.maxReports)) {
-  progress(`reporting ${signature} (${items.length} attempt(s))`);
+for (const group of [...groups.values()].slice(0, PARAMS.maxReports)) {
+  const items = group.items;
+  const signature = [...group.signatures].sort((a, b) => items.filter((i) => i.a.signature === b).length - items.filter((i) => i.a.signature === a).length)[0];
+  const messageText = items.find((i) => i.a.message.original)?.a.message.original || '';
+  const messageTitle = items.find((i) => i.a.message.display)?.a.message.display || '';
+  progress(`reporting ${signature}${messageText ? ' — ' + messageText : ''} (${items.length} attempt(s))`);
   try {
     let target = null;
     let related = null;
-    if (KNOWN[signature]) {
-      const known = ghJson('issue', 'view', String(KNOWN[signature]), '-R', PARAMS.repo, '--json', 'number,state,url,closedAt');
+    const knownSignature = group.signatures.size === 1 ? signature : null;
+    const expectedMessage = knownSignature ? KNOWN_MESSAGES[knownSignature] : null;
+    const messageMatches = !expectedMessage || !group.messages.size || [...group.messages].every((message) => expectedMessage.test(message));
+    if (knownSignature && KNOWN[knownSignature] && messageMatches) {
+      const known = ghJson('issue', 'view', String(KNOWN[knownSignature]), '-R', PARAMS.repo, '--json', 'number,state,url,closedAt');
       const released = installedReleasedAt();
       if (known.state === 'OPEN') target = known.number;
       else if (released && Date.parse(known.closedAt) > released) {
@@ -1199,7 +1314,7 @@ for (const [signature, items] of [...groups].slice(0, PARAMS.maxReports)) {
         continue;
       } else related = known.url;
     }
-    const title = '[auto-fix] ' + TITLES[signature];
+    const title = '[auto-fix] ' + TITLES[signature] + (messageTitle ? ': ' + messageTitle : '');
     if (!target) {
       const open = ghJson('issue', 'list', '-R', PARAMS.repo, '--state', 'open', '--search', `in:title "${title}"`, '--json', 'number,title');
       target = (open || []).find((i) => i.title === title)?.number || null;
@@ -1253,8 +1368,9 @@ for (const [signature, items] of [...groups].slice(0, PARAMS.maxReports)) {
     progress(`report failed: ${message}`);
   }
 }
-for (const [signature, items] of [...groups].slice(PARAMS.maxReports)) {
-  results.push({ signature, keys: items.map((i) => i.ev.key), action: 'postponed (--max-reports)' });
+for (const group of [...groups.values()].slice(PARAMS.maxReports)) {
+  const signature = [...group.signatures][0];
+  results.push({ signature, keys: group.items.map((i) => i.ev.key), action: 'postponed (--max-reports)' });
 }
 if (!PARAMS.dry) {
   fs.mkdirSync(path.dirname(STATE), { recursive: true });
