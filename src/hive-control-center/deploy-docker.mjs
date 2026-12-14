@@ -1977,37 +1977,46 @@ nextStep('Verifying claude');
 // Treat known quota messages as a soft warning (the deploy is not broken,
 // the Anthropic account is rate-limited) and a real model reply as success.
 {
-  const claudeCmd = 'claude -p "reply with only the literal token OK_CLAUDE_PROBE" --model haiku';
-  const claudeProbe = await $({ mirror: false })`docker exec ${CONTAINER} bash -l -c ${claudeCmd}`;
-  const claudeOut = `${claudeProbe.stdout || ''}\n${claudeProbe.stderr || ''}`;
-  log(`claude output:\n${claudeOut}`);
-  const quotaExhausted = /weekly limit|usage limit|rate limit|quota/i.test(claudeOut);
-  const modelReplied = /OK_CLAUDE_PROBE/.test(claudeOut);
-  // Fresh box: no credentials. `claude -p` prints "Not logged in · Please run
-  // /login" (or "Invalid API key"). This is NOT a deploy failure — warn + let
-  // the operator log in (interactively if --interactive-login), then continue.
-  const notLoggedIn = /not logged in|please run \/login|run `?\/login`?|invalid api key|no credentials/i.test(claudeOut);
-  if (modelReplied) {
-    console.log('>>> claude is working (model returned probe token)');
-  } else if (notLoggedIn) {
-    await handleUnauthenticated('claude', 'claude /login', 'Claude Code has no credentials on this fresh box.');
-  } else if (quotaExhausted) {
-    // Use console.log (stdout), not console.warn (stderr): SSH multiplexes
-    // the two streams without ordering guarantees, so a stderr warning here
-    // can appear AFTER the next step's header, confusing the log timeline.
-    console.log('>>> WARNING: claude reached a quota/usage limit — CLI is installed and authenticated, but model did not reply');
-    console.log(`>>> ${claudeOut.trim().split('\n')[0]}`);
+  const credentialCheck = await capture(
+    `docker exec ${VARIANT.execUserFlag} ${CONTAINER} bash -l -c 'test -s "$HOME/.claude/.hive-mind-auth/claude/.credentials.json" || test -s "$HOME/.claude/.credentials.json"'`.replace(/  +/g, ' '),
+  );
+  const claudeCredentialsPresent = credentialCheck.code === 0;
+  if (!claudeCredentialsPresent) {
+    console.log('>>> claude credentials are absent — skipping the model probe so no request is sent to Anthropic.');
+    console.log('>>>          Claude tasks stay unavailable until an account is logged in.');
   } else {
-    // WARN-CLOSED (not fatal): the CLI is installed (Step 15 verified `claude
-    // --version`); any remaining non-success here is almost always an auth or
-    // billing/API condition we didn't explicitly pattern-match (e.g. a 403, a new
-    // "credit balance too low" wording, an org-verification prompt). Per policy,
-    // auth/billing must NEVER fail the deploy — the bot starts and runs regardless;
-    // the operator just needs to fix the account. Warn and continue instead of exit.
-    console.log('>>> WARNING: claude did not return the probe token and was not recognized as logged-in/quota — likely an auth or billing/API condition.');
-    console.log('>>>          The CLI is installed; the bot will run, but claude tasks need a working/authenticated account.');
-    console.log(`>>>          To log in / check: docker exec -it ${CONTAINER} bash -lc 'claude /login'`);
-    if (claudeOut.trim()) console.log(`>>>          claude said: ${claudeOut.trim().split('\n').slice(0, 3).join(' | ')}`);
+    const claudeCmd = 'claude -p "reply with only the literal token OK_CLAUDE_PROBE" --model haiku';
+    const claudeProbe = await $({ mirror: false })`docker exec ${CONTAINER} bash -l -c ${claudeCmd}`;
+    const claudeOut = `${claudeProbe.stdout || ''}\n${claudeProbe.stderr || ''}`;
+    log(`claude output:\n${claudeOut}`);
+    const quotaExhausted = /weekly limit|usage limit|rate limit|quota/i.test(claudeOut);
+    const modelReplied = /OK_CLAUDE_PROBE/.test(claudeOut);
+    // Fresh box: no credentials. `claude -p` prints "Not logged in · Please run
+    // /login" (or "Invalid API key"). This is NOT a deploy failure — warn + let
+    // the operator log in (interactively if --interactive-login), then continue.
+    const notLoggedIn = /not logged in|please run \/login|run `?\/login`?|invalid api key|no credentials/i.test(claudeOut);
+    if (modelReplied) {
+      console.log('>>> claude is working (model returned probe token)');
+    } else if (notLoggedIn) {
+      await handleUnauthenticated('claude', 'claude /login', 'Claude Code has no credentials on this fresh box.');
+    } else if (quotaExhausted) {
+      // Use console.log (stdout), not console.warn (stderr): SSH multiplexes
+      // the two streams without ordering guarantees, so a stderr warning here
+      // can appear AFTER the next step's header, confusing the log timeline.
+      console.log('>>> WARNING: claude reached a quota/usage limit — CLI is installed and authenticated, but model did not reply');
+      console.log(`>>> ${claudeOut.trim().split('\n')[0]}`);
+    } else {
+      // WARN-CLOSED (not fatal): the CLI is installed (Step 15 verified `claude
+      // --version`); any remaining non-success here is almost always an auth or
+      // billing/API condition we didn't explicitly pattern-match (e.g. a 403, a new
+      // "credit balance too low" wording, an org-verification prompt). Per policy,
+      // auth/billing must NEVER fail the deploy — the bot starts and runs regardless;
+      // the operator just needs to fix the account. Warn and continue instead of exit.
+      console.log('>>> WARNING: claude did not return the probe token and was not recognized as logged-in/quota — likely an auth or billing/API condition.');
+      console.log('>>>          The CLI is installed; the bot will run, but claude tasks need a working/authenticated account.');
+      console.log(`>>>          To log in / check: docker exec -it ${CONTAINER} bash -lc 'claude /login'`);
+      if (claudeOut.trim()) console.log(`>>>          claude said: ${claudeOut.trim().split('\n').slice(0, 3).join(' | ')}`);
+    }
   }
 }
 
