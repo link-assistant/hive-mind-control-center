@@ -368,7 +368,7 @@ before doing anything destructive. Run with `--verbose` to see each command.
 
 `--prepare` does the slow, download-heavy parts while the current deployment keeps running:
 
-- syncs the AI sessions (`claude`, `codex`, `claude.json`) into `data/backups/mirror/`;
+- syncs the AI sessions (`claude`, `codex`, `claude.json`) into the repository-root `data/backups/mirror/`;
 - pre-pulls the hive-mind image on the server (skipped with less than 35 GB free). The running container keeps its own image.
 
 It never reboots, provisions swap, stops or removes a container, or empties server buckets (the cleanup runs as a dry run, so you see what the real deploy will reclaim). Leftover temp archives are listed, not deleted. Its output goes to `deploy-remote-docker.prepare.log`, so it does not truncate the log of a deploy that is still running.

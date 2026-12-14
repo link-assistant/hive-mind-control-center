@@ -389,7 +389,7 @@ const config = makeConfig({
         choices: ['pigz', 'zstd', 'rsync'],
         // How to back up the claude/codex AI session data:
         //   rsync (DEFAULT) - NO compression. rsync a persistent local mirror
-        //                     (data/backups/mirror/), transferring only changed
+        //                     (repository-root data/backups/mirror/), transferring only changed
         //                     files at max throughput. Fastest on repeat runs and
         //                     RESUMABLE (--partial --inplace): a dropped connection
         //                     picks up where it left off instead of re-downloading
@@ -418,7 +418,7 @@ const config = makeConfig({
         // Run ONLY the AI session-data backup, then exit BEFORE any deploy step
         // (no Node install, no file copy, no deploy-docker.mjs run). The point is
         // to PRE-SYNC everything ahead of time: with the default rsync mode this
-        // populates the persistent local mirror (data/backups/mirror/) so that a
+        // populates the persistent local mirror (repository-root data/backups/mirror/) so that a
         // later real deploy's backup step transfers only the small delta and the
         // redeploy is fast. Run this repeatedly in advance; the actual redeploy
         // then has almost nothing left to download. NOTE: server-side cleanup
@@ -978,16 +978,17 @@ const banner = (title) => {
 // into ~/.hive-mind/{claude,codex} on the server. That data is directly ours
 // and is valuable for investigating problems, but keeping it on the server
 // indefinitely is a privacy risk (the host is not fully secure). So every deploy
-// makes a fresh local backup under ./data/backups/ relative to THIS script.
+// makes a fresh local backup under the repository-root ./data/backups/.
 //
 // Three modes (--backup-mode):
 //   rsync (DEFAULT) NO compression. rsync a persistent local mirror
-//                   (data/backups/mirror/), max-throughput, deltas only, and
-//                   RESUMABLE — a dropped connection resumes instead of losing
-//                   the whole transfer (the one-shot archive modes do not).
+//                   (repository-root data/backups/mirror/), max-throughput,
+//                   deltas only, and RESUMABLE — a dropped connection resumes
+//                   instead of losing the whole transfer (the one-shot archive
+//                   modes do not).
 //   pigz            parallel gzip on server, then download one .tar.gz archive.
 //   zstd            parallel zstd -19 on server, then download one .tar.zst.
-const BACKUPS_ROOT = resolve(__dirname, 'data', 'backups');
+const BACKUPS_ROOT = resolve(__dirname, '..', '..', 'data', 'backups');
 const BACKUP_MODE = config.backupMode;
 
 // --- Temp backup-archive lifecycle -----------------------------------------
