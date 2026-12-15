@@ -38,9 +38,11 @@ node auto-fix.mjs --disk-report
 Local deployment runs `deploy-docker.mjs` against the local Docker daemon,
 without SSH, jump hosts, host reboots, swap provisioning, or server backups. It
 defaults to the simpler `plain` image and stores persistent bot state in
-`~/.hive-mind` (override with `--state-dir`). Use `--image-variant dind` to run
-the dind image locally; local dind defaults to the self-contained nested daemon
-so macOS does not need a writable `/home/box`. MTProxy is not supported by local
+`~/.hive-mind` (override with `--state-dir`). The local plain container mounts
+the host Docker socket, so `--isolation docker` tasks run on the host daemon
+(the bot therefore has host Docker control). Use `--image-variant dind` for a
+self-contained nested daemon; local dind defaults to that mode so macOS does not
+need a writable `/home/box`. MTProxy is not supported by local
 macOS deployment because its MSS rules require Linux iptables.
 
 Auth mounts are selectable per tool with `--auth-mode host|separate` and

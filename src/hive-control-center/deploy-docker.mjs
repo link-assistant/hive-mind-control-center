@@ -490,13 +490,17 @@ const MODE_FLAGS = {
     needsDockerd: true,
     isDooD: false,
   },
-  // plain image: no isolation daemon, no special run flags.
+  // plain image: no isolation daemon of its own. Locally we still mount the
+  // host daemon socket so a `--isolation docker` task can run on the host via
+  // Docker-outside-of-Docker; hive-mind maps /home/box mount sources back to
+  // their host paths (docker-mount-namespace), so no /home/box symlinks are
+  // needed on macOS. Remote plain deployments keep the old no-socket behavior.
   none: {
-    runFlags: '',
+    runFlags: LOCAL ? '-v /var/run/docker.sock:/var/run/docker.sock' : '',
     tempEnvFlags: '',
     finalEnvFlags: '',
     needsDockerd: false,
-    isDooD: false,
+    isDooD: LOCAL,
   },
 };
 const MODEF = MODE_FLAGS[MODE];
@@ -505,7 +509,7 @@ const MODEF = MODE_FLAGS[MODE];
 // isolation-task mount sources there. That layout is normal on a Linux root
 // deployment, but a local macOS user cannot create /home/box without sudo, and
 // local mode must never require it. Fail early with an actionable alternative.
-if (LOCAL && MODEF.isDooD) {
+if (LOCAL && MODEF.isDooD && VARIANT.supportsIsolationModes) {
   const boxHome = '/home/box';
   let writable = false;
   try {
@@ -523,6 +527,8 @@ if (LOCAL && MODEF.isDooD) {
 console.log(`>>> Image variant: ${config.imageVariant} (image: ${IMAGE})`);
 if (VARIANT.supportsIsolationModes) {
   console.log(`>>> Docker isolation mode: ${MODE}${MODE === 'dood' ? ' (no-copy, shares host daemon)' : ' (nested daemon, passthrough copy)'}`);
+} else if (MODEF.isDooD) {
+  console.log('>>> Docker isolation: local host daemon via mounted socket (plain image)');
 }
 
 // Repository names (without tag) for each variant, used for inactive-variant
@@ -1586,7 +1592,7 @@ await run(`docker images --digests ${IMAGE}`);
 // in JS. See link-foundation/command-stream (brace/space token quoting).
 let CHILD_IMAGE = null;
 let RESOLVED_VERSION = null;
-if (VARIANT.supportsIsolationModes) {
+if (VARIANT.supportsIsolationModes || MODEF.isDooD) {
   nextStep('Resolving concrete version tag for isolation tasks (never latest)');
   const inspectResult = await $({ mirror: false })`docker image inspect ${IMAGE}`;
   let version = null;
@@ -1870,7 +1876,7 @@ if (OWNED_AUTH_PATHS.length) {
 // the container; we then copy the result out to the host for DooD task mounts
 // (see "Persisting git identity" step after gh-setup-git-identity below).
 
-if (MODEF.isDooD) {
+if (MODEF.isDooD && !LOCAL) {
   nextStep('Wiring DooD isolation-task config paths on host (symlinks to real config)');
   // In DooD, isolation tasks run on the HOST daemon. hive-mind's isolation runner
   // builds the task's bind-mount SOURCES from the bot's homedir (/home/box/...):
@@ -2434,7 +2440,7 @@ if (ghAuthed || config.interactiveLogin) {
   console.log(`>>>          To log in now: docker exec -it ${CONTAINER} bash -lc 'gh auth login' then re-run the deploy.`);
 }
 
-if (MODEF.isDooD && gitIdentityConfigured) {
+if (MODEF.isDooD && !LOCAL && gitIdentityConfigured) {
   nextStep('Persisting git identity to host for DooD isolation tasks');
   // gh-setup-git-identity wrote /home/box/.gitconfig INSIDE the container (not a
   // mount now, so git's atomic-rename write succeeds). DooD isolation tasks run on

@@ -40,7 +40,8 @@ if (hasFlag('help') || inputArgs.includes('-h')) {
   console.log(`Usage: node deploy-local-docker.mjs [deploy-docker options]
 
 Runs deploy-docker.mjs against the local Docker daemon. Defaults:
-  --image-variant plain        simplest local image (override with --image-variant dind)
+  --image-variant plain        simplest local image; still supports Docker
+                               isolation by mounting the host daemon socket
   --isolation-mode dind        only when the dind image is selected
   --state-dir ~/.hive-mind     persistent config/auth state
   --shell-helper-path ~/.local/bin/hive-mind-shell
@@ -56,6 +57,10 @@ Auth mounts (each accepts "host", "separate", or a custom path):
 Host mode for claude/codex shares the host login/config but overlays the audited
 agents, plugins, skills, commands, rules and prompts dirs with writable state
 paths, so the bot's minimal-config audit cannot read or repair host entries.
+
+Local plain deployments mount /var/run/docker.sock, so the bot's
+--isolation docker tasks run on the host daemon. This gives the bot host
+Docker control; omit Docker isolation for tasks that must not have it.
 
 Linux and remote deployments default claude/codex to "separate" so the deploy
 never changes ownership of your real home-directory credentials. Use

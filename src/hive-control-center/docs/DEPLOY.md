@@ -12,6 +12,10 @@ local Docker daemon. It does **not** use SSH, jump hosts, server reboots, swap
 provisioning, or server backups; those are host-provisioning steps in
 `deploy-remote-docker.mjs`, not part of building the bot container.
 
+The local `plain` container mounts `/var/run/docker.sock`, so `--isolation docker`
+tasks run on the host daemon. The bot therefore has host Docker control; use the
+`dind` variant with nested isolation if that is not acceptable.
+
 ```bash
 # From this directory, with .lenv present:
 node deploy-local-docker.mjs
@@ -27,7 +31,7 @@ Local defaults:
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| Image variant | `plain` | Use `--image-variant dind` if tasks need Docker isolation. |
+| Image variant | `plain` | Mounts the host Docker socket, so `--isolation docker` tasks run on the host daemon. Use `--image-variant dind` for a self-contained nested daemon. |
 | Isolation mode (dind only) | `dind` | Self-contained nested daemon; avoids needing a writable host `/home/box`, which macOS cannot provide without sudo. |
 | State directory | `~/.hive-mind` | Default location for separated auth and bot state. |
 | Shell helper | `~/.local/bin/hive-mind-shell` | No write access to `/usr/local/bin` required. |
