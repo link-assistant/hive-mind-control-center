@@ -67,7 +67,7 @@ const config = makeConfig({
       .option('claude-auth', {
         type: 'string',
         default: getenv('HIVE_MIND_CLAUDE_AUTH') || '',
-        description: 'Claude config source: "host" (~/.claude), "separate" (~/.hive-mind/claude), or a custom path. Default: host on local macOS, separate elsewhere.',
+        description: 'Claude auth source: "host" shares ~/.claude/.credentials.json, "separate" (~/.hive-mind/claude), or a custom config path. Host mode keeps custom agents/plugins separate. Default: host on local macOS, separate elsewhere.',
       })
       .option('claude-json-auth', {
         type: 'string',
@@ -77,7 +77,7 @@ const config = makeConfig({
       .option('codex-auth', {
         type: 'string',
         default: getenv('HIVE_MIND_CODEX_AUTH') || '',
-        description: 'Codex auth source: "host" (~/.codex), "separate" (~/.hive-mind/codex), or a custom path. Default: host on local macOS, separate elsewhere.',
+        description: 'Codex auth source: "host" shares ~/.codex/auth.json, "separate" (~/.hive-mind/codex), or a custom config path. Host mode keeps Codex config/plugins separate. Default: host on local macOS, separate elsewhere.',
       })
       .option('antigravity-auth', {
         type: 'string',
@@ -291,11 +291,24 @@ const codexAuthSetting = normalizeAuthSetting(config.codexAuth || AUTH_MODE, loc
 const ghAuthSetting = normalizeAuthSetting(config.ghAuth || AUTH_MODE, 'separate');
 const antigravityAuthSetting = normalizeAuthSetting(config.antigravityAuth || AUTH_MODE, 'separate');
 
+// "host" for claude/codex shares only the login credential file, not the whole
+// host config tree. Mounting ~/.claude or ~/.codex wholesale would let the bot's
+// minimal-agent-config audit read (and repair) the operator's own agents,
+// plugins and settings, and Codex's read-only plugin caches make that repair
+// fail. The container keeps its own writable config dir and overlays just the
+// host credential, so the login is shared without touching the host config.
+const claudeAuthSource = claudeAuthSetting === 'host'
+  ? statePath('claude')
+  : resolveAuthPath(claudeAuthSetting, statePath('claude'), hostAuthPath('.claude'));
+const codexAuthSource = codexAuthSetting === 'host'
+  ? statePath('codex')
+  : resolveAuthPath(codexAuthSetting, statePath('codex'), hostAuthPath('.codex'));
+
 const AUTH_MOUNTS = [
   {
     name: 'claude',
     setting: claudeAuthSetting,
-    source: resolveAuthPath(claudeAuthSetting, statePath('claude'), hostAuthPath('.claude')),
+    source: claudeAuthSource,
     target: '/home/box/.claude',
     separatePath: statePath('claude'),
     file: false,
@@ -303,7 +316,7 @@ const AUTH_MOUNTS = [
   {
     name: 'codex',
     setting: codexAuthSetting,
-    source: resolveAuthPath(codexAuthSetting, statePath('codex'), hostAuthPath('.codex')),
+    source: codexAuthSource,
     target: '/home/box/.codex',
     separatePath: statePath('codex'),
     file: false,
@@ -333,34 +346,33 @@ const AUTH_MOUNTS = [
     file: false,
   },
 ];
-// Codex keeps read-only plugin/marketplace cache entries in ~/.codex. Sharing
-// that whole directory makes the bot's agent-config audit fail with EPERM when
-// it tries to remove them. Keep the host auth/config but overlay only the
-// writable caches with STATE_DIR paths.
-const AUTH_OVERLAYS = codexAuthSetting === 'host'
-  ? [
-      {
-        name: 'codex-plugins',
-        setting: 'separate',
-        source: statePath('codex-runtime', 'plugins'),
-        target: '/home/box/.codex/plugins',
-        separatePath: statePath('codex-runtime', 'plugins'),
-        file: false,
-      },
-      {
-        name: 'codex-tmp',
-        setting: 'separate',
-        source: statePath('codex-runtime', '.tmp'),
-        target: '/home/box/.codex/.tmp',
-        separatePath: statePath('codex-runtime', '.tmp'),
-        file: false,
-      },
-    ]
-  : [];
+const hostCredentialOverlay = (name, hostFile, target) => {
+  if (!fs.existsSync(hostFile)) {
+    console.log(`>>> WARNING: ${name} host credential not found at ${hostFile}; the container will stay logged out until it is created.`);
+    return null;
+  }
+  return {
+    name,
+    setting: 'host',
+    source: fs.realpathSync(hostFile),
+    target,
+    separatePath: null,
+    file: true,
+    hostCredential: true,
+  };
+};
+const AUTH_OVERLAYS = [
+  claudeAuthSetting === 'host'
+    ? hostCredentialOverlay('claude-credentials', hostAuthPath('.claude', '.credentials.json'), '/home/box/.claude/.credentials.json')
+    : null,
+  codexAuthSetting === 'host'
+    ? hostCredentialOverlay('codex-auth', hostAuthPath('.codex', 'auth.json'), '/home/box/.codex/auth.json')
+    : null,
+].filter(Boolean);
 const ALL_AUTH_MOUNTS = [...AUTH_MOUNTS, ...AUTH_OVERLAYS];
 console.log(`>>> Auth mounts: ${AUTH_MOUNTS.map((mount) => `${mount.name}=${mount.setting}`).join(', ')}`);
 if (AUTH_OVERLAYS.length) {
-  console.log(`>>> Auth cache overlays: ${AUTH_OVERLAYS.map((mount) => `${mount.name}=separate`).join(', ')}`);
+  console.log(`>>> Auth credential overlays: ${AUTH_OVERLAYS.map((mount) => `${mount.name}=host`).join(', ')}`);
 }
 
 // Optional Telegram MTProto proxy deployed alongside the bot (--mtproxy).
@@ -1837,7 +1849,7 @@ await run(`docker rm ${CONTAINER}`);
 nextStep('Ensuring host mount directories exist');
 const AUTH_DIRS = [
   ...new Set(
-    ALL_AUTH_MOUNTS.flatMap((mount) => (mount.file ? [path.dirname(mount.source)] : [mount.source])),
+    ALL_AUTH_MOUNTS.filter((mount) => !mount.hostCredential).flatMap((mount) => (mount.file ? [path.dirname(mount.source)] : [mount.source])),
   ),
 ];
 // Only credentials that live under STATE_DIR are ours to chown. Host-shared or
