@@ -60,7 +60,9 @@ paths, so the bot's minimal-config audit cannot read or repair host entries.
 
 Local plain deployments mount /var/run/docker.sock, so the bot's
 --isolation docker tasks run on the host daemon. This gives the bot host
-Docker control; omit Docker isolation for tasks that must not have it.
+Docker control; omit Docker isolation for tasks that must not have it. If the
+separate gh auth is logged out, the deploy copies the host git user.name and
+user.email for commits; pushing still needs a container gh login.
 
 Linux and remote deployments default claude/codex to "separate" so the deploy
 never changes ownership of your real home-directory credentials. Use

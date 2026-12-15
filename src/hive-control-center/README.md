@@ -42,7 +42,10 @@ defaults to the simpler `plain` image and stores persistent bot state in
 the host Docker socket, so `--isolation docker` tasks run on the host daemon
 (the bot therefore has host Docker control). Use `--image-variant dind` for a
 self-contained nested daemon; local dind defaults to that mode so macOS does not
-need a writable `/home/box`. MTProxy is not supported by local
+need a writable `/home/box`. If `gh` is still logged out, the deploy copies the
+host `user.name`/`user.email` into the container so isolated tasks pass their
+git identity preflight; pushing and opening PRs still need a container `gh`
+login. MTProxy is not supported by local
 macOS deployment because its MSS rules require Linux iptables.
 
 Auth mounts are selectable per tool with `--auth-mode host|separate` and

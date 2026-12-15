@@ -14,7 +14,10 @@ provisioning, or server backups; those are host-provisioning steps in
 
 The local `plain` container mounts `/var/run/docker.sock`, so `--isolation docker`
 tasks run on the host daemon. The bot therefore has host Docker control; use the
-`dind` variant with nested isolation if that is not acceptable.
+`dind` variant with nested isolation if that is not acceptable. If the separate
+`gh` auth is still logged out, the deploy copies the host git `user.name` and
+`user.email` into the container for commits; pushing and PRs still need a
+container `gh auth login`.
 
 ```bash
 # From this directory, with .lenv present:

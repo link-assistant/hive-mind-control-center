@@ -2437,15 +2437,34 @@ nextStep('Setting up git identity');
 // configured automatically on the next deploy once gh is logged in). With
 // --interactive-login the user opted into interactive prompts, so we run it anyway.
 const ghAuthed = (await run(`docker exec ${CONTAINER} bash -l -c 'gh auth status'`, { ignoreErrors: true, silent: true }))?.code === 0;
+const setContainerGitIdentity = async (name, email) => {
+  await run(`docker exec ${VARIANT.execUserFlag} ${CONTAINER} git config --global user.name ${shellQuote(name)}`.replace(/  +/g, ' '));
+  await run(`docker exec ${VARIANT.execUserFlag} ${CONTAINER} git config --global user.email ${shellQuote(email)}`.replace(/  +/g, ' '));
+};
 let gitIdentityConfigured = false;
 if (ghAuthed || config.interactiveLogin) {
   if (!ghAuthed) console.log('>>> gh not authenticated, but --interactive-login is set — running gh-setup-git-identity (may prompt for a login).');
   await dockerSh('gh-setup-git-identity');
   gitIdentityConfigured = true;
 } else {
-  console.log('>>> WARNING: gh is not authenticated — skipping git identity setup (would otherwise block on an interactive gh login).');
-  console.log('>>>          Git identity will be configured automatically on the next deploy once gh is logged in.');
-  console.log(`>>>          To log in now: docker exec -it ${CONTAINER} bash -lc 'gh auth login' then re-run the deploy.`);
+  // gh is deliberately isolated in local deployments, so it can be logged out
+  // while the host still has a perfectly good git identity. Use that identity
+  // for commits instead of blocking the task at its git preflight. Pushing and
+  // PR creation still require the container's own gh login.
+  const hostNameResult = await $({ mirror: false })`git config --global --get user.name`;
+  const hostEmailResult = await $({ mirror: false })`git config --global --get user.email`;
+  const hostName = hostNameResult.code === 0 ? hostNameResult.stdout.trim() : '';
+  const hostEmail = hostEmailResult.code === 0 ? hostEmailResult.stdout.trim() : '';
+  if (hostName && hostEmail) {
+    await setContainerGitIdentity(hostName, hostEmail);
+    gitIdentityConfigured = true;
+    console.log('>>> gh is not authenticated; using the host git identity for commits.');
+    console.log('>>> Pushing and opening PRs still need the container gh login.');
+  } else {
+    console.log('>>> WARNING: gh is not authenticated and the host has no git identity — skipping git identity setup.');
+    console.log('>>>          Isolated tasks will fail their git identity preflight until you set one.');
+    console.log(`>>>          To log in now: docker exec -it ${CONTAINER} bash -lc 'gh auth login' then re-run the deploy.`);
+  }
 }
 
 if (MODEF.isDooD && !LOCAL && gitIdentityConfigured) {
