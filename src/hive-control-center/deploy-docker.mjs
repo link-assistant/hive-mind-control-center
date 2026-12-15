@@ -1591,7 +1591,7 @@ await run(`docker stop ${CONTAINER}`);
 await run(`docker rm ${CONTAINER}`);
 
 nextStep('Ensuring host mount directories exist');
-await run(`mkdir -p /root/.hive-mind/claude /root/.hive-mind/codex /root/.hive-mind/gh`);
+await run(`mkdir -p /root/.hive-mind/claude /root/.hive-mind/codex /root/.hive-mind/gh /root/.hive-mind/antigravity-cli`);
 // claude.json is bind-mounted as a FILE (see MOUNTS below), so the source MUST
 // exist before `docker run` — otherwise Docker auto-creates it as a DIRECTORY and
 // breaks .claude.json entirely. But it must NOT be an EMPTY file: claude parses it
@@ -1612,7 +1612,7 @@ if (MODEF.isDooD) {
   // In DooD, isolation tasks run on the HOST daemon. hive-mind's isolation runner
   // builds the task's bind-mount SOURCES from the bot's homedir (/home/box/...):
   //   /home/box/.config/gh, /home/box/.claude, /home/box/.claude.json,
-  //   /home/box/.codex, /home/box/.gitconfig
+  //   /home/box/.codex, /home/box/.gemini/antigravity-cli, /home/box/.gitconfig
   // Those source paths are resolved on the HOST at task-run time. They do not
   // exist there, so Docker auto-creates them as EMPTY DIRECTORIES, which then
   // fails to bind onto the container's FILE paths (.claude.json/.gitconfig):
@@ -1635,8 +1635,9 @@ if (MODEF.isDooD) {
     ['/root/.hive-mind/claude', '/home/box/.claude'],
     ['/root/.hive-mind/claude.json', '/home/box/.claude.json'],
     ['/root/.hive-mind/codex', '/home/box/.codex'],
+    ['/root/.hive-mind/antigravity-cli', '/home/box/.gemini/antigravity-cli'],
   ];
-  await run(`mkdir -p /home/box/.config`);
+  await run(`mkdir -p /home/box/.config /home/box/.gemini`);
   for (const [target, linkPath] of dooDLinks) {
     // Remove any leftover (Docker auto-created empty dir, or a stale link), then
     // create the symlink. `ln -sfn` replaces an existing symlink atomically but
@@ -1659,11 +1660,14 @@ await run(`bash -c 'if docker volume inspect hive-mind-formal-ai-memory >/dev/nu
 
 nextStep('Starting final container with bot');
 // Using -dit so docker attach works with Ctrl+P, Ctrl+Q to detach
-// Volume mounts persist claude config, codex config, claude.json, gh auth, and
-// git identity across restarts/rebuilds.
+// Volume mounts persist claude config, codex config, antigravity config,
+// claude.json, gh auth, and git identity across restarts/rebuilds.
 const MOUNTS = [
   '-v /root/.hive-mind/claude:/home/box/.claude',
   '-v /root/.hive-mind/codex:/home/box/.codex',
+  // Antigravity CLI stores its sign-in/session state here. Persist it so
+  // `agy usage` (and therefore /limits) still works after a redeploy.
+  '-v /root/.hive-mind/antigravity-cli:/home/box/.gemini/antigravity-cli',
   '-v /root/.hive-mind/claude.json:/home/box/.claude.json',
   '-v /root/.hive-mind/gh:/home/box/.config/gh',
   // No .gitconfig mount: git's atomic-rename writes break on a single-file bind
@@ -1893,7 +1897,7 @@ nextStep('Fixing mount permissions');
 const idResult = await run(`docker exec ${CONTAINER} id -u box`);
 const uidGid = idResult.stdout.trim();
 log(`Detected UID: ${uidGid}`);
-await run(`chown -R ${uidGid}:${uidGid} /root/.hive-mind/claude /root/.hive-mind/codex /root/.hive-mind/gh`);
+await run(`chown -R ${uidGid}:${uidGid} /root/.hive-mind/claude /root/.hive-mind/codex /root/.hive-mind/gh /root/.hive-mind/antigravity-cli`);
 await run(`chown ${uidGid}:${uidGid} /root/.hive-mind/claude.json`);
 
 nextStep('Checking agent --version (final container)');
