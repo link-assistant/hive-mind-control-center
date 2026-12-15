@@ -30,8 +30,8 @@ HIVE_MIND_MIN_START_INTERVAL_FLOOR_MS: 300000
 
 # Auth mounts (optional). Each value accepts "host", "separate", or a path.
 # Default: gh separate (~/.hive-mind/gh); claude/claude-json/codex host on local
-# macOS; all separate on Linux/remote. For claude/codex, host shares only the
-# host login credential file and keeps custom agents/plugins/config separate.
+# macOS; all separate on Linux/remote. For claude/codex, host shares the host
+# login/config but overlays audited agent/plugin/skill dirs with state paths.
 # HIVE_MIND_AUTH_MODE changes the default for every tool; per-tool keys override
 # it. Keep gh separate unless you really want the container to inherit the host
 # gh token and its scopes.

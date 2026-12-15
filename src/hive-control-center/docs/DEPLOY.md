@@ -32,7 +32,7 @@ Local defaults:
 | State directory | `~/.hive-mind` | Default location for separated auth and bot state. |
 | Shell helper | `~/.local/bin/hive-mind-shell` | No write access to `/usr/local/bin` required. |
 | `gh` auth | `separate` | `~/.hive-mind/gh`, so the container never inherits the host token. |
-| `claude` / `codex` auth | `host` on macOS; `separate` on Linux/remote | macOS shares the existing host login credential file; Linux/remote keep credentials under the state directory to avoid UID 1001 ownership changes. |
+| `claude` / `codex` auth | `host` on macOS; `separate` on Linux/remote | macOS shares the existing host login/config with audited dirs overlaid from state; Linux/remote keep everything under the state directory to avoid UID 1001 ownership changes. |
 | `antigravity-cli` auth | `separate` | `~/.hive-mind/antigravity-cli`. |
 
 On macOS, Docker Desktop maps bind-mount ownership for the container user, so the
@@ -46,13 +46,13 @@ Each credential directory can be mounted from one of three places:
 
 - `separate` — under `--state-dir` (default for `gh` and, on Linux/remote, for
   claude/codex);
-- `host` — the normal host location. For claude/codex this shares only the
-  login credential (`~/.claude/.credentials.json`, `~/.codex/auth.json`);
-  `gh` and `antigravity` share their whole config directory. Host mode never
-  shares the host's claude/codex agents, plugins, skills, or tool config, so the
-  bot's minimal-config audit cannot read or repair the host configuration.
+- `host` — the normal host location. For claude/codex this shares the host
+  login/config but overlays the audited `agents`, `plugins`, `skills`,
+  `commands`, `rules`, `output-styles` (Claude) and `plugins`, `.tmp`, `skills`,
+  `prompts` (Codex) dirs with writable state paths. The bot's minimal-config
+  audit therefore cannot read or repair the host's custom entries.
   `claude.json` remains a direct host file mount because Claude keeps account
-  metadata there.
+  metadata there. `gh` and `antigravity` share their whole config directory.
 - an explicit path — treats the path as the whole config/credential directory.
 
 ```bash

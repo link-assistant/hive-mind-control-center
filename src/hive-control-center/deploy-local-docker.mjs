@@ -47,15 +47,15 @@ Runs deploy-docker.mjs against the local Docker daemon. Defaults:
 
 Auth mounts (each accepts "host", "separate", or a custom path):
   --gh-auth separate           default: ~/.hive-mind/gh, never the host token
-  --claude-auth host           default on macOS: share ~/.claude/.credentials.json
+  --claude-auth host           default on macOS: share ~/.claude
   --claude-json-auth host      default on macOS: share ~/.claude.json
-  --codex-auth host            default on macOS: share ~/.codex/auth.json
+  --codex-auth host            default on macOS: share ~/.codex
   --antigravity-auth separate  default: ~/.hive-mind/antigravity-cli
   --auth-mode host|separate    change the default for every tool at once
 
-Host mode for claude/codex shares only the login credential, not the host's
-agents, plugins, skills, or tool config. That keeps the bot's minimal-config
-audit from reading or repairing the host configuration.
+Host mode for claude/codex shares the host login/config but overlays the audited
+agents, plugins, skills, commands, rules and prompts dirs with writable state
+paths, so the bot's minimal-config audit cannot read or repair host entries.
 
 Linux and remote deployments default claude/codex to "separate" so the deploy
 never changes ownership of your real home-directory credentials. Use

@@ -46,11 +46,12 @@ macOS deployment because its MSS rules require Linux iptables.
 Auth mounts are selectable per tool with `--auth-mode host|separate` and
 `--gh-auth`, `--claude-auth`, `--claude-json-auth`, `--codex-auth`, and
 `--antigravity-auth` (`host`, `separate`, or a custom path). Defaults keep `gh`
-isolated in `~/.hive-mind/gh`; claude/codex share only the host login credential
-file on macOS and stay separate on Linux/remote, so the bot's config audit never
-reads or repairs the host's agents, plugins, or settings. This avoids exposing
-the host `gh` token to the container while allowing a container-only token
-without repository deletion.
+isolated in `~/.hive-mind/gh`; claude/codex share the host login and config on
+macOS and stay separate on Linux/remote. In host mode the audited agent, plugin,
+skill, command and rules dirs are overlaid with writable state paths, so the
+bot's config audit never reads or repairs the host's custom entries. This avoids
+exposing the host `gh` token to the container while allowing a container-only
+token without repository deletion.
 
 Normal auto-fix runs print container disk use by task, including the container,
 its `start-command` execution UUID and the GitHub issue or pull request. The
