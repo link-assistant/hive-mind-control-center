@@ -55,7 +55,7 @@ const config = makeConfig({
         description: 'Path for the generated hive-mind-shell helper (default: /usr/local/bin/hive-mind-shell, or ~/.local/bin/hive-mind-shell with --local)',
       })
       .option('auth-mode', {
-        choices: ['host', 'separate'],
+        type: 'string',
         default: getenv('HIVE_MIND_AUTH_MODE') || '',
         description: 'Default auth mount for every tool: "host" shares the host config directories, "separate" keeps them under --state-dir. Per-tool --*-auth options override it. Default: gh separate; claude/claude-json/codex host on local macOS; all separate on Linux/remote.',
       })
@@ -265,6 +265,10 @@ console.log(`>>> Persistent state directory: ${STATE_DIR}${LOCAL ? ' (local mode
 // --*-auth options still win. --auth-mode host + --gh-auth separate is the
 // usual "share agent logins but isolate GitHub" setup.
 const AUTH_MODE = String(config.authMode || '').trim().toLowerCase();
+if (AUTH_MODE && AUTH_MODE !== 'host' && AUTH_MODE !== 'separate') {
+  console.error(`>>> ERROR: --auth-mode must be "host" or "separate" (got ${JSON.stringify(config.authMode)}).`);
+  process.exit(1);
+}
 const normalizeAuthSetting = (value, fallback) => {
   const raw = String(value || '').trim();
   if (!raw) return fallback;
@@ -329,7 +333,35 @@ const AUTH_MOUNTS = [
     file: false,
   },
 ];
+// Codex keeps read-only plugin/marketplace cache entries in ~/.codex. Sharing
+// that whole directory makes the bot's agent-config audit fail with EPERM when
+// it tries to remove them. Keep the host auth/config but overlay only the
+// writable caches with STATE_DIR paths.
+const AUTH_OVERLAYS = codexAuthSetting === 'host'
+  ? [
+      {
+        name: 'codex-plugins',
+        setting: 'separate',
+        source: statePath('codex-runtime', 'plugins'),
+        target: '/home/box/.codex/plugins',
+        separatePath: statePath('codex-runtime', 'plugins'),
+        file: false,
+      },
+      {
+        name: 'codex-tmp',
+        setting: 'separate',
+        source: statePath('codex-runtime', '.tmp'),
+        target: '/home/box/.codex/.tmp',
+        separatePath: statePath('codex-runtime', '.tmp'),
+        file: false,
+      },
+    ]
+  : [];
+const ALL_AUTH_MOUNTS = [...AUTH_MOUNTS, ...AUTH_OVERLAYS];
 console.log(`>>> Auth mounts: ${AUTH_MOUNTS.map((mount) => `${mount.name}=${mount.setting}`).join(', ')}`);
+if (AUTH_OVERLAYS.length) {
+  console.log(`>>> Auth cache overlays: ${AUTH_OVERLAYS.map((mount) => `${mount.name}=separate`).join(', ')}`);
+}
 
 // Optional Telegram MTProto proxy deployed alongside the bot (--mtproxy).
 //
@@ -1805,13 +1837,13 @@ await run(`docker rm ${CONTAINER}`);
 nextStep('Ensuring host mount directories exist');
 const AUTH_DIRS = [
   ...new Set(
-    AUTH_MOUNTS.flatMap((mount) => (mount.file ? [path.dirname(mount.source)] : [mount.source])),
+    ALL_AUTH_MOUNTS.flatMap((mount) => (mount.file ? [path.dirname(mount.source)] : [mount.source])),
   ),
 ];
 // Only credentials that live under STATE_DIR are ours to chown. Host-shared or
 // custom auth paths belong to the operator and must keep their host ownership.
 const OWNED_AUTH_PATHS = [
-  ...new Set(AUTH_MOUNTS.filter((mount) => mount.source === mount.separatePath).map((mount) => mount.source)),
+  ...new Set(ALL_AUTH_MOUNTS.filter((mount) => mount.source === mount.separatePath).map((mount) => mount.source)),
 ];
 const SHARED_HOST_AUTH_PATHS = AUTH_MOUNTS.filter((mount) => mount.setting === 'host').map((mount) => mount.source);
 const CLAUDE_JSON_AUTH_FILE = AUTH_MOUNTS.find((mount) => mount.name === 'claude-json').source;
@@ -1889,7 +1921,7 @@ nextStep('Starting final container with bot');
 // Volume mounts persist claude config, codex config, antigravity config,
 // claude.json, gh auth, and git identity across restarts/rebuilds. Each source
 // is resolved from --auth-mode / --*-auth (host, separate, or a custom path).
-const MOUNTS = AUTH_MOUNTS.map((mount) => mountFlag(mount.source, mount.target)).join(' ');
+const MOUNTS = ALL_AUTH_MOUNTS.map((mount) => mountFlag(mount.source, mount.target)).join(' ');
 // No .gitconfig mount: git's atomic-rename writes break on a single-file bind
 // mount. It is written to the container FS by gh-setup-git-identity and copied
 // to the host for DooD task mounts afterward.
