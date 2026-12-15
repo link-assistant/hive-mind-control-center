@@ -1961,6 +1961,14 @@ if (MODEF.isDooD || MODEF.needsDockerd) {
   } else {
     console.log(`>>> WARNING: could not determine host docker socket GID (got "${hostDockerGid}"); docker socket access may fail`);
   }
+  // Docker Desktop's virtiofs presents the host socket as root:root inside
+  // Linux containers regardless of the macOS host GID, and the image's box user
+  // is not in group 0. Add the visible socket group too; the stat above only
+  // reports the macOS-side owner.
+  if (process.platform === 'darwin') {
+    socketGroupFlag = `--group-add 0 ${socketGroupFlag}`.trim();
+    console.log('>>> Docker Desktop presents the mounted socket as root:root; added group 0 for box access');
+  }
 }
 
 // DinD mode only: pin the passthrough allowlist to the CONCRETE version tag so the
