@@ -43,6 +43,13 @@ the dind image locally; local dind defaults to the self-contained nested daemon
 so macOS does not need a writable `/home/box`. MTProxy is not supported by local
 macOS deployment because its MSS rules require Linux iptables.
 
+Auth mounts are selectable per tool with `--auth-mode host|separate` and
+`--gh-auth`, `--claude-auth`, `--claude-json-auth`, `--codex-auth`, and
+`--antigravity-auth` (`host`, `separate`, or a custom path). Defaults keep `gh`
+isolated in `~/.hive-mind/gh`; claude/codex share the host login on macOS and
+stay separate on Linux/remote. This avoids exposing the host `gh` token to the
+container while allowing a container-only token without repository deletion.
+
 Normal auto-fix runs print container disk use by task, including the container,
 its `start-command` execution UUID and the GitHub issue or pull request. The
 `--disk-report` mode adds images, volumes and host directories and writes

@@ -29,13 +29,52 @@ Local defaults:
 | --- | --- | --- |
 | Image variant | `plain` | Use `--image-variant dind` if tasks need Docker isolation. |
 | Isolation mode (dind only) | `dind` | Self-contained nested daemon; avoids needing a writable host `/home/box`, which macOS cannot provide without sudo. |
-| State directory | `~/.hive-mind` | Mounted into the container; holds claude/codex/antigravity/gh config. |
+| State directory | `~/.hive-mind` | Default location for separated auth and bot state. |
 | Shell helper | `~/.local/bin/hive-mind-shell` | No write access to `/usr/local/bin` required. |
+| `gh` auth | `separate` | `~/.hive-mind/gh`, so the container never inherits the host token. |
+| `claude` / `claude.json` / `codex` auth | `host` on macOS; `separate` on Linux/remote | macOS shares the existing host login; Linux/remote keep credentials under the state directory to avoid UID 1001 ownership changes. |
+| `antigravity-cli` auth | `separate` | `~/.hive-mind/antigravity-cli`. |
 
 On macOS, Docker Desktop maps bind-mount ownership for the container user, so the
 deploy skips host `chown` to the container's box UID. On Linux, a non-root deploy
 performs that ownership fix through a short-lived root container, so it still does
 not need `sudo`.
+
+### Auth mount isolation
+
+Each credential directory can be mounted from one of three places:
+
+- `separate` — under `--state-dir` (default for `gh` and, on Linux/remote, for
+  claude/codex);
+- `host` — the normal host location (`~/.config/gh`, `~/.claude`,
+  `~/.claude.json`, `~/.codex`, `~/.gemini/antigravity-cli`);
+- an explicit path.
+
+```bash
+# Share the host Claude/Codex logins but keep GitHub isolated:
+node deploy-local-docker.mjs
+
+# Use host credentials for everything, including GitHub:
+node deploy-local-docker.mjs --auth-mode host
+
+# Isolate everything:
+node deploy-local-docker.mjs --auth-mode separate
+
+# Mixed: share Codex, isolate everything else:
+node deploy-local-docker.mjs --codex-auth host --auth-mode separate
+```
+
+Per-tool flags are `--gh-auth`, `--claude-auth`, `--claude-json-auth`,
+`--codex-auth`, and `--antigravity-auth`. The same values can be set with
+`HIVE_MIND_GH_AUTH`, `HIVE_MIND_CLAUDE_AUTH`, `HIVE_MIND_CLAUDE_JSON_AUTH`,
+`HIVE_MIND_CODEX_AUTH`, and `HIVE_MIND_ANTIGRAVITY_AUTH`; `HIVE_MIND_AUTH_MODE`
+sets the global default.
+
+The separate `gh` directory is intentional: a token created with
+`docker exec -it hive-mind bash -lc 'gh auth login'` can be scoped without
+repository deletion, while the host's own `gh` token is never exposed to the
+container. Mounting `--gh-auth host` shares the host token and all of its
+server-side scopes.
 
 MTProxy is not supported by local macOS deployment because its MSS rules require
 Linux iptables; deploy the bot without the proxy locally, or run it on Ubuntu.

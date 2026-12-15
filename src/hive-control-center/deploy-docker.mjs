@@ -54,6 +54,36 @@ const config = makeConfig({
         default: getenv('HIVE_MIND_SHELL_HELPER_PATH') || '',
         description: 'Path for the generated hive-mind-shell helper (default: /usr/local/bin/hive-mind-shell, or ~/.local/bin/hive-mind-shell with --local)',
       })
+      .option('auth-mode', {
+        choices: ['host', 'separate'],
+        default: getenv('HIVE_MIND_AUTH_MODE') || '',
+        description: 'Default auth mount for every tool: "host" shares the host config directories, "separate" keeps them under --state-dir. Per-tool --*-auth options override it. Default: gh separate; claude/claude-json/codex host on local macOS; all separate on Linux/remote.',
+      })
+      .option('gh-auth', {
+        type: 'string',
+        default: getenv('HIVE_MIND_GH_AUTH') || '',
+        description: 'GitHub CLI auth source: "separate" (default, ~/.hive-mind/gh), "host" (~/.config/gh), or a custom path. Keep separate to avoid exposing the host gh token (and its scopes) to the container.',
+      })
+      .option('claude-auth', {
+        type: 'string',
+        default: getenv('HIVE_MIND_CLAUDE_AUTH') || '',
+        description: 'Claude config source: "host" (~/.claude), "separate" (~/.hive-mind/claude), or a custom path. Default: host on local macOS, separate elsewhere.',
+      })
+      .option('claude-json-auth', {
+        type: 'string',
+        default: getenv('HIVE_MIND_CLAUDE_JSON_AUTH') || '',
+        description: 'Claude .claude.json source: "host" (~/.claude.json), "separate" (~/.hive-mind/claude.json), or a custom path. Default follows --claude-auth for host/separate.',
+      })
+      .option('codex-auth', {
+        type: 'string',
+        default: getenv('HIVE_MIND_CODEX_AUTH') || '',
+        description: 'Codex auth source: "host" (~/.codex), "separate" (~/.hive-mind/codex), or a custom path. Default: host on local macOS, separate elsewhere.',
+      })
+      .option('antigravity-auth', {
+        type: 'string',
+        default: getenv('HIVE_MIND_ANTIGRAVITY_AUTH') || '',
+        description: 'Antigravity CLI auth source: "host" (~/.gemini/antigravity-cli), "separate" (~/.hive-mind/antigravity-cli, default), or a custom path.',
+      })
       .option('image-variant', {
         choices: ['dind', 'plain'],
         // Default is 'dind' (konard/hive-mind-dind:1.74.3+ on box-dind 2.1.4+),
@@ -220,6 +250,86 @@ const statePath = (...parts) => path.join(STATE_DIR, ...parts);
 const shellQuote = (value) => `'${String(value).replace(/'/g, "'\\''")}'`;
 const mountFlag = (source, target, suffix = '') => `-v ${shellQuote(`${source}:${target}${suffix}`)}`;
 console.log(`>>> Persistent state directory: ${STATE_DIR}${LOCAL ? ' (local mode)' : ''}`);
+
+// Auth mounts are configurable per tool. "separate" keeps credentials under
+// STATE_DIR (the historical behavior); "host" shares the host's own default
+// config directory; any other value is used as a custom source path.
+//
+// Defaults are deliberately asymmetric:
+//   gh          -> separate, so a container login cannot inherit the host gh
+//                  token (and its scopes, which may include repository deletion).
+//   claude/codex-> host on local macOS (share the host login, as requested),
+//                  separate on Linux/remote to avoid fighting UID 1001 ownership.
+//   antigravity -> separate.
+// --auth-mode host|separate changes the default for all tools; per-tool
+// --*-auth options still win. --auth-mode host + --gh-auth separate is the
+// usual "share agent logins but isolate GitHub" setup.
+const AUTH_MODE = String(config.authMode || '').trim().toLowerCase();
+const normalizeAuthSetting = (value, fallback) => {
+  const raw = String(value || '').trim();
+  if (!raw) return fallback;
+  const lower = raw.toLowerCase();
+  return lower === 'host' || lower === 'separate' ? lower : raw;
+};
+const hostAuthPath = (...parts) => path.join(HOME_DIR, ...parts);
+const resolveAuthPath = (setting, separatePath, hostPath) => {
+  if (setting === 'host') return hostPath;
+  if (setting === 'separate') return separatePath;
+  return path.resolve(expandHome(setting));
+};
+const localHostDefault = LOCAL && process.platform === 'darwin' ? 'host' : 'separate';
+const claudeAuthSetting = normalizeAuthSetting(config.claudeAuth || AUTH_MODE, localHostDefault);
+const claudeJsonAuthSetting = normalizeAuthSetting(
+  config.claudeJsonAuth || AUTH_MODE,
+  claudeAuthSetting === 'host' || claudeAuthSetting === 'separate' ? claudeAuthSetting : 'separate',
+);
+const codexAuthSetting = normalizeAuthSetting(config.codexAuth || AUTH_MODE, localHostDefault);
+const ghAuthSetting = normalizeAuthSetting(config.ghAuth || AUTH_MODE, 'separate');
+const antigravityAuthSetting = normalizeAuthSetting(config.antigravityAuth || AUTH_MODE, 'separate');
+
+const AUTH_MOUNTS = [
+  {
+    name: 'claude',
+    setting: claudeAuthSetting,
+    source: resolveAuthPath(claudeAuthSetting, statePath('claude'), hostAuthPath('.claude')),
+    target: '/home/box/.claude',
+    separatePath: statePath('claude'),
+    file: false,
+  },
+  {
+    name: 'codex',
+    setting: codexAuthSetting,
+    source: resolveAuthPath(codexAuthSetting, statePath('codex'), hostAuthPath('.codex')),
+    target: '/home/box/.codex',
+    separatePath: statePath('codex'),
+    file: false,
+  },
+  {
+    name: 'antigravity',
+    setting: antigravityAuthSetting,
+    source: resolveAuthPath(antigravityAuthSetting, statePath('antigravity-cli'), hostAuthPath('.gemini', 'antigravity-cli')),
+    target: '/home/box/.gemini/antigravity-cli',
+    separatePath: statePath('antigravity-cli'),
+    file: false,
+  },
+  {
+    name: 'claude-json',
+    setting: claudeJsonAuthSetting,
+    source: resolveAuthPath(claudeJsonAuthSetting, statePath('claude.json'), hostAuthPath('.claude.json')),
+    target: '/home/box/.claude.json',
+    separatePath: statePath('claude.json'),
+    file: true,
+  },
+  {
+    name: 'gh',
+    setting: ghAuthSetting,
+    source: resolveAuthPath(ghAuthSetting, statePath('gh'), hostAuthPath('.config', 'gh')),
+    target: '/home/box/.config/gh',
+    separatePath: statePath('gh'),
+    file: false,
+  },
+];
+console.log(`>>> Auth mounts: ${AUTH_MOUNTS.map((mount) => `${mount.name}=${mount.setting}`).join(', ')}`);
 
 // Optional Telegram MTProto proxy deployed alongside the bot (--mtproxy).
 //
@@ -1693,14 +1803,19 @@ await run(`docker stop ${CONTAINER}`);
 await run(`docker rm ${CONTAINER}`);
 
 nextStep('Ensuring host mount directories exist');
-const STATE_DIRS = [
-  statePath('claude'),
-  statePath('codex'),
-  statePath('gh'),
-  statePath('antigravity-cli'),
+const AUTH_DIRS = [
+  ...new Set(
+    AUTH_MOUNTS.flatMap((mount) => (mount.file ? [path.dirname(mount.source)] : [mount.source])),
+  ),
 ];
-const STATE_CLAUDE_JSON = statePath('claude.json');
-await run(`mkdir -p ${STATE_DIRS.map(shellQuote).join(' ')}`);
+// Only credentials that live under STATE_DIR are ours to chown. Host-shared or
+// custom auth paths belong to the operator and must keep their host ownership.
+const OWNED_AUTH_PATHS = [
+  ...new Set(AUTH_MOUNTS.filter((mount) => mount.source === mount.separatePath).map((mount) => mount.source)),
+];
+const SHARED_HOST_AUTH_PATHS = AUTH_MOUNTS.filter((mount) => mount.setting === 'host').map((mount) => mount.source);
+const CLAUDE_JSON_AUTH_FILE = AUTH_MOUNTS.find((mount) => mount.name === 'claude-json').source;
+await run(`mkdir -p ${AUTH_DIRS.map(shellQuote).join(' ')}`);
 // claude.json is bind-mounted as a FILE (see MOUNTS below), so the source MUST
 // exist before `docker run` — otherwise Docker auto-creates it as a DIRECTORY and
 // breaks .claude.json entirely. But it must NOT be an EMPTY file: claude parses it
@@ -1708,8 +1823,15 @@ await run(`mkdir -p ${STATE_DIRS.map(shellQuote).join(' ')}`);
 // which it reports as corrupted (it self-heals, but noisily). So seed a valid
 // empty JSON object `{}` when the file is missing OR zero-length, and otherwise
 // leave a real existing config (e.g. restored from the mirror) untouched.
-await run(`[ -s ${shellQuote(STATE_CLAUDE_JSON)} ] || printf '{}' > ${shellQuote(STATE_CLAUDE_JSON)}`);
-await chownHostState([...STATE_DIRS, STATE_CLAUDE_JSON], `${BOX_UID}:${BOX_GID}`);
+await run(`[ -s ${shellQuote(CLAUDE_JSON_AUTH_FILE)} ] || printf '{}' > ${shellQuote(CLAUDE_JSON_AUTH_FILE)}`);
+if (SHARED_HOST_AUTH_PATHS.length && (!LOCAL || process.platform === 'linux')) {
+  console.log(`>>> WARNING: sharing host auth with the container requires box (UID ${BOX_UID}) to be able to write these paths:`);
+  console.log(`>>>          ${SHARED_HOST_AUTH_PATHS.join(', ')}`);
+  console.log('>>>          Use --<tool>-auth separate (or a custom path) if that is not intended.');
+}
+if (OWNED_AUTH_PATHS.length) {
+  await chownHostState(OWNED_AUTH_PATHS, `${BOX_UID}:${BOX_GID}`);
+}
 // NOTE: .gitconfig is deliberately NOT bind-mounted as a file. git writes its
 // config via a temp-file + atomic rename, which fails with "Device or resource
 // busy" when the target is a single-file bind mount (you cannot rename over a
@@ -1734,19 +1856,13 @@ if (MODEF.isDooD) {
   // This is a hive-mind DooD-support gap (it should resolve mount sources to host
   // paths in DooD) — reported in link-assistant/hive-mind#1962. Deploy-side
   // workaround: make the host paths hive-mind references resolve, via symlinks, to
-  // the bot's REAL config under /root/.hive-mind/*. Docker follows symlink mount
+  // the bot's REAL config (STATE_DIR or the configured host auth path). Docker follows symlink mount
   // sources, so every task reuses the same real credentials with correct types.
   //
   // .gitconfig is handled LATER (after gh-setup-git-identity writes it to the
   // container FS, then we copy it to /root/.hive-mind/gitconfig and symlink it),
   // because it cannot be a file bind mount (git atomic-rename → "resource busy").
-  const dooDLinks = [
-    [statePath('gh'), '/home/box/.config/gh'],
-    [statePath('claude'), '/home/box/.claude'],
-    [STATE_CLAUDE_JSON, '/home/box/.claude.json'],
-    [statePath('codex'), '/home/box/.codex'],
-    [statePath('antigravity-cli'), '/home/box/.gemini/antigravity-cli'],
-  ];
+  const dooDLinks = AUTH_MOUNTS.map((mount) => [mount.source, mount.target]);
   await run(`mkdir -p /home/box/.config /home/box/.gemini`);
   for (const [target, linkPath] of dooDLinks) {
     // Remove any leftover (Docker auto-created empty dir, or a stale link), then
@@ -1771,19 +1887,12 @@ await run(`bash -c 'if docker volume inspect hive-mind-formal-ai-memory >/dev/nu
 nextStep('Starting final container with bot');
 // Using -dit so docker attach works with Ctrl+P, Ctrl+Q to detach
 // Volume mounts persist claude config, codex config, antigravity config,
-// claude.json, gh auth, and git identity across restarts/rebuilds.
-const MOUNTS = [
-  mountFlag(statePath('claude'), '/home/box/.claude'),
-  mountFlag(statePath('codex'), '/home/box/.codex'),
-  // Antigravity CLI stores its sign-in/session state here. Persist it so
-  // `agy usage` (and therefore /limits) still works after a redeploy.
-  mountFlag(statePath('antigravity-cli'), '/home/box/.gemini/antigravity-cli'),
-  mountFlag(STATE_CLAUDE_JSON, '/home/box/.claude.json'),
-  mountFlag(statePath('gh'), '/home/box/.config/gh'),
-  // No .gitconfig mount: git's atomic-rename writes break on a single-file bind
-  // mount. It is written to the container FS by gh-setup-git-identity and copied
-  // to the host for DooD task mounts afterward.
-].join(' ');
+// claude.json, gh auth, and git identity across restarts/rebuilds. Each source
+// is resolved from --auth-mode / --*-auth (host, separate, or a custom path).
+const MOUNTS = AUTH_MOUNTS.map((mount) => mountFlag(mount.source, mount.target)).join(' ');
+// No .gitconfig mount: git's atomic-rename writes break on a single-file bind
+// mount. It is written to the container FS by gh-setup-git-identity and copied
+// to the host for DooD task mounts afterward.
 // DooD: the box user (UID 1001) must be able to READ the host docker socket
 // mounted at /var/run/docker.sock, or `docker` inside the bot cannot reach the
 // host daemon. The socket bind-mounts in with its numeric HOST group (the host's
@@ -2011,7 +2120,9 @@ nextStep('Fixing mount permissions');
 const idResult = await run(`docker exec ${CONTAINER} id -u box`);
 const uidGid = idResult.stdout.trim();
 log(`Detected UID: ${uidGid}`);
-await chownHostState([...STATE_DIRS, STATE_CLAUDE_JSON], `${uidGid}:${uidGid}`);
+if (OWNED_AUTH_PATHS.length) {
+  await chownHostState(OWNED_AUTH_PATHS, `${uidGid}:${uidGid}`);
+}
 
 nextStep('Checking agent --version (final container)');
 await dockerSh('agent --version');

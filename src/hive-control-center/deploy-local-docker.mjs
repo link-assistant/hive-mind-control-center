@@ -45,6 +45,19 @@ Runs deploy-docker.mjs against the local Docker daemon. Defaults:
   --state-dir ~/.hive-mind     persistent config/auth state
   --shell-helper-path ~/.local/bin/hive-mind-shell
 
+Auth mounts (each accepts "host", "separate", or a custom path):
+  --gh-auth separate           default: ~/.hive-mind/gh, never the host token
+  --claude-auth host           default on macOS: ~/.claude
+  --claude-json-auth host      default on macOS: ~/.claude.json
+  --codex-auth host            default on macOS: ~/.codex
+  --antigravity-auth separate  default: ~/.hive-mind/antigravity-cli
+  --auth-mode host|separate    change the default for every tool at once
+
+Linux and remote deployments default claude/codex to "separate" so the deploy
+never changes ownership of your real home-directory credentials. Use
+--auth-mode host (or per-tool --*-auth host) only if box (UID 1001) can write
+those host paths.
+
 The remote-only options (--server-*, --jump-*, --verify-reboot, backups) are not
 accepted here; this wrapper never contacts a server and never reboots the host.
 
