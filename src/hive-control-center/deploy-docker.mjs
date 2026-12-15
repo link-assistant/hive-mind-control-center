@@ -31,12 +31,29 @@ const { $ } = await use('command-stream@1.6.2');
 const { makeConfig } = await use('lino-arguments@0.3.0');
 const fs = await import('node:fs');
 const crypto = await import('node:crypto');
+const os = await import('node:os');
+const path = await import('node:path');
 
 const config = makeConfig({
   yargs: ({ yargs, getenv }) =>
     yargs
       .version(false)
       .help(false)
+      .option('local', {
+        type: 'boolean',
+        default: (getenv('HIVE_MIND_LOCAL') || '').toLowerCase() === 'true',
+        description: 'Local Docker deployment mode: keep persistent state in a user-writable directory instead of /root, and install the shell helper under ~/.local/bin when available.',
+      })
+      .option('state-dir', {
+        type: 'string',
+        default: getenv('HIVE_MIND_STATE_DIR') || '',
+        description: 'Host directory for persistent bot config (default: /root/.hive-mind, or ~/.hive-mind with --local)',
+      })
+      .option('shell-helper-path', {
+        type: 'string',
+        default: getenv('HIVE_MIND_SHELL_HELPER_PATH') || '',
+        description: 'Path for the generated hive-mind-shell helper (default: /usr/local/bin/hive-mind-shell, or ~/.local/bin/hive-mind-shell with --local)',
+      })
       .option('image-variant', {
         choices: ['dind', 'plain'],
         // Default is 'dind' (konard/hive-mind-dind:1.74.3+ on box-dind 2.1.4+),
@@ -183,6 +200,27 @@ const log = (...args) => { if (VERBOSE) console.log('[DEBUG]', ...args); };
 
 const CONTAINER = 'hive-mind';
 
+// Local mode keeps every persistent host path under a user-writable directory.
+// The remote deploy still uses /root/.hive-mind, so its on-disk layout is
+// unchanged. Local mode is selected by deploy-local-docker.mjs (or --local).
+const LOCAL = config.local === true;
+const HOME_DIR = os.homedir();
+const expandHome = (value) => {
+  const raw = String(value || '');
+  if (raw === '~') return HOME_DIR;
+  if (raw.startsWith('~/')) return path.join(HOME_DIR, raw.slice(2));
+  return raw;
+};
+const DEFAULT_STATE_DIR = LOCAL ? path.join(HOME_DIR, '.hive-mind') : '/root/.hive-mind';
+const STATE_DIR = path.resolve(expandHome(config.stateDir || DEFAULT_STATE_DIR));
+const SHELL_HELPER_PATH = path.resolve(expandHome(
+  config.shellHelperPath || (LOCAL ? path.join(HOME_DIR, '.local', 'bin', 'hive-mind-shell') : '/usr/local/bin/hive-mind-shell'),
+));
+const statePath = (...parts) => path.join(STATE_DIR, ...parts);
+const shellQuote = (value) => `'${String(value).replace(/'/g, "'\\''")}'`;
+const mountFlag = (source, target, suffix = '') => `-v ${shellQuote(`${source}:${target}${suffix}`)}`;
+console.log(`>>> Persistent state directory: ${STATE_DIR}${LOCAL ? ' (local mode)' : ''}`);
+
 // Optional Telegram MTProto proxy deployed alongside the bot (--mtproxy).
 //
 // The DEFAULT engine is the official classic mtproto-proxy image. It is the only
@@ -197,8 +235,9 @@ const CONTAINER = 'hive-mind';
 const MTPROXY_ENGINE = String(config.mtproxyEngine || 'classic').toLowerCase();
 const MTPROXY_HOST_PORT = String(config.mtproxyPort || '443').trim();
 const MTPROXY_CONTAINER_PORT = '443';
-const MTPROXY_MTG_CONFIG_DIR = '/root/.hive-mtproxy';
-const MTPROXY_CLASSIC_CONFIG_DIR = `/root/.hive-mtproxy-classic-${MTPROXY_HOST_PORT}`;
+const MTPROXY_STATE_ROOT = LOCAL ? STATE_DIR : '/root';
+const MTPROXY_MTG_CONFIG_DIR = path.join(MTPROXY_STATE_ROOT, '.hive-mtproxy');
+const MTPROXY_CLASSIC_CONFIG_DIR = path.join(MTPROXY_STATE_ROOT, `.hive-mtproxy-classic-${MTPROXY_HOST_PORT}`);
 const MTPROXY_CONTAINER = MTPROXY_ENGINE === 'classic'
   ? `mtproxy-classic-${MTPROXY_HOST_PORT}`
   : 'mtproxy';
@@ -321,6 +360,25 @@ const MODE_FLAGS = {
 };
 const MODEF = MODE_FLAGS[MODE];
 
+// DooD needs writable /home/box symlinks on the HOST because hive-mind resolves
+// isolation-task mount sources there. That layout is normal on a Linux root
+// deployment, but a local macOS user cannot create /home/box without sudo, and
+// local mode must never require it. Fail early with an actionable alternative.
+if (LOCAL && MODEF.isDooD) {
+  const boxHome = '/home/box';
+  let writable = false;
+  try {
+    fs.mkdirSync(boxHome, { recursive: true });
+    fs.accessSync(boxHome, fs.constants.W_OK);
+    writable = true;
+  } catch {}
+  if (!writable) {
+    console.error('>>> ERROR: Local DooD mode needs a writable /home/box on the host for isolation-task config symlinks.');
+    console.error('>>>        Use --image-variant plain for the simplest local deployment, or --image-variant dind --isolation-mode dind.');
+    process.exit(1);
+  }
+}
+
 console.log(`>>> Image variant: ${config.imageVariant} (image: ${IMAGE})`);
 if (VARIANT.supportsIsolationModes) {
   console.log(`>>> Docker isolation mode: ${MODE}${MODE === 'dood' ? ' (no-copy, shares host daemon)' : ' (nested daemon, passthrough copy)'}`);
@@ -430,6 +488,34 @@ const run = async (command, { silent = false, ignoreErrors = false } = {}) => {
   } catch (error) {
     log(`Command failed (code ${error.code}):`, error.message || error);
     if (!ignoreErrors) throw error;
+  }
+};
+
+// Ensure the host-side state paths are writable by the container's box user.
+//
+// Remote deployments run as root, so a direct chown is correct. Local
+// deployments run as an ordinary user: on macOS Docker Desktop maps bind-mount
+// ownership for the container already (and a host chown to UID 1001 is refused),
+// while on Linux a non-root user cannot chown to box either. For the Linux
+// non-root case, perform the chown through a short-lived root container that
+// mounts the same host path, which works without sudo on the host.
+const chownHostStateViaContainer = async (hostPath, owner) => {
+  await run(
+    `docker run --rm -u root ${mountFlag(hostPath, '/chown-target')} --entrypoint chown ${IMAGE} -R ${owner} /chown-target`,
+    { silent: true },
+  );
+};
+const chownHostState = async (hostPaths, owner) => {
+  if (!LOCAL || (typeof process.getuid === 'function' && process.getuid() === 0)) {
+    await run(`chown -R ${owner} ${hostPaths.map(shellQuote).join(' ')}`);
+    return;
+  }
+  if (process.platform === 'darwin') {
+    console.log('>>> Skipping host chown on macOS; Docker Desktop maps bind-mount ownership for the container user.');
+    return;
+  }
+  for (const hostPath of hostPaths) {
+    await chownHostStateViaContainer(hostPath, owner);
   }
 };
 
@@ -1444,7 +1530,11 @@ if (VARIANT.supportsIsolationModes && RESOLVED_VERSION) {
 
 // Clean up old/dangling images and reclaim disk space
 await run(`docker image prune -f`, { ignoreErrors: true });
-await run(`docker system prune -f`, { ignoreErrors: true });
+if (LOCAL) {
+  console.log('>>> Local mode: skipping global docker system prune (unrelated stopped containers and networks are left alone)');
+} else {
+  await run(`docker system prune -f`, { ignoreErrors: true });
+}
 
 nextStep('Starting temporary container for setup');
 // Last line of defense against a name conflict: force-remove ${CONTAINER} one
@@ -1578,6 +1668,18 @@ if (MODEF.needsDockerd) {
   await run(`docker exec -u root ${CONTAINER} sh -c "find /var/lib/docker -mindepth 1 -delete"`, { ignoreErrors: true });
 }
 
+// Capture the box user's numeric identity while the setup container still
+// exists. Local mode needs it before the final container starts to make the host
+// state directory writable (a non-root Linux host cannot chown to box directly).
+const boxUidResult = await run(`docker exec ${CONTAINER} id -u box`, { silent: true });
+const boxGidResult = await run(`docker exec ${CONTAINER} id -g box`, { silent: true });
+const BOX_UID = String(boxUidResult?.stdout || '').trim();
+const BOX_GID = String(boxGidResult?.stdout || '').trim();
+if (!/^\d+$/.test(BOX_UID) || !/^\d+$/.test(BOX_GID)) {
+  console.error(`>>> ERROR: could not determine numeric uid/gid for box (uid=${BOX_UID || '?'}, gid=${BOX_GID || '?'})`);
+  process.exit(1);
+}
+
 nextStep('Committing container');
 // DooD dind variant: the temp container ran with DIND_SKIP_DAEMON=1, which
 // `docker commit` carries into the committed image — exactly what we want, since
@@ -1591,7 +1693,14 @@ await run(`docker stop ${CONTAINER}`);
 await run(`docker rm ${CONTAINER}`);
 
 nextStep('Ensuring host mount directories exist');
-await run(`mkdir -p /root/.hive-mind/claude /root/.hive-mind/codex /root/.hive-mind/gh /root/.hive-mind/antigravity-cli`);
+const STATE_DIRS = [
+  statePath('claude'),
+  statePath('codex'),
+  statePath('gh'),
+  statePath('antigravity-cli'),
+];
+const STATE_CLAUDE_JSON = statePath('claude.json');
+await run(`mkdir -p ${STATE_DIRS.map(shellQuote).join(' ')}`);
 // claude.json is bind-mounted as a FILE (see MOUNTS below), so the source MUST
 // exist before `docker run` — otherwise Docker auto-creates it as a DIRECTORY and
 // breaks .claude.json entirely. But it must NOT be an EMPTY file: claude parses it
@@ -1599,7 +1708,8 @@ await run(`mkdir -p /root/.hive-mind/claude /root/.hive-mind/codex /root/.hive-m
 // which it reports as corrupted (it self-heals, but noisily). So seed a valid
 // empty JSON object `{}` when the file is missing OR zero-length, and otherwise
 // leave a real existing config (e.g. restored from the mirror) untouched.
-await run(`[ -s /root/.hive-mind/claude.json ] || printf '{}' > /root/.hive-mind/claude.json`);
+await run(`[ -s ${shellQuote(STATE_CLAUDE_JSON)} ] || printf '{}' > ${shellQuote(STATE_CLAUDE_JSON)}`);
+await chownHostState([...STATE_DIRS, STATE_CLAUDE_JSON], `${BOX_UID}:${BOX_GID}`);
 // NOTE: .gitconfig is deliberately NOT bind-mounted as a file. git writes its
 // config via a temp-file + atomic rename, which fails with "Device or resource
 // busy" when the target is a single-file bind mount (you cannot rename over a
@@ -1631,11 +1741,11 @@ if (MODEF.isDooD) {
   // container FS, then we copy it to /root/.hive-mind/gitconfig and symlink it),
   // because it cannot be a file bind mount (git atomic-rename → "resource busy").
   const dooDLinks = [
-    ['/root/.hive-mind/gh', '/home/box/.config/gh'],
-    ['/root/.hive-mind/claude', '/home/box/.claude'],
-    ['/root/.hive-mind/claude.json', '/home/box/.claude.json'],
-    ['/root/.hive-mind/codex', '/home/box/.codex'],
-    ['/root/.hive-mind/antigravity-cli', '/home/box/.gemini/antigravity-cli'],
+    [statePath('gh'), '/home/box/.config/gh'],
+    [statePath('claude'), '/home/box/.claude'],
+    [STATE_CLAUDE_JSON, '/home/box/.claude.json'],
+    [statePath('codex'), '/home/box/.codex'],
+    [statePath('antigravity-cli'), '/home/box/.gemini/antigravity-cli'],
   ];
   await run(`mkdir -p /home/box/.config /home/box/.gemini`);
   for (const [target, linkPath] of dooDLinks) {
@@ -1643,7 +1753,7 @@ if (MODEF.isDooD) {
     // create the symlink. `ln -sfn` replaces an existing symlink atomically but
     // refuses to replace a non-empty dir, so we rm -rf the leftover first. These
     // leftovers are always empty Docker placeholders (no real box user on host).
-    await run(`bash -c 'rm -rf ${linkPath} && ln -sfn ${target} ${linkPath}'`);
+    await run(`rm -rf ${shellQuote(linkPath)} && ln -sfn ${shellQuote(target)} ${shellQuote(linkPath)}`);
   }
   await run(`bash -c 'echo "DooD task-config symlinks:"; ls -la /home/box /home/box/.config'`, { ignoreErrors: true });
 }
@@ -1663,13 +1773,13 @@ nextStep('Starting final container with bot');
 // Volume mounts persist claude config, codex config, antigravity config,
 // claude.json, gh auth, and git identity across restarts/rebuilds.
 const MOUNTS = [
-  '-v /root/.hive-mind/claude:/home/box/.claude',
-  '-v /root/.hive-mind/codex:/home/box/.codex',
+  mountFlag(statePath('claude'), '/home/box/.claude'),
+  mountFlag(statePath('codex'), '/home/box/.codex'),
   // Antigravity CLI stores its sign-in/session state here. Persist it so
   // `agy usage` (and therefore /limits) still works after a redeploy.
-  '-v /root/.hive-mind/antigravity-cli:/home/box/.gemini/antigravity-cli',
-  '-v /root/.hive-mind/claude.json:/home/box/.claude.json',
-  '-v /root/.hive-mind/gh:/home/box/.config/gh',
+  mountFlag(statePath('antigravity-cli'), '/home/box/.gemini/antigravity-cli'),
+  mountFlag(STATE_CLAUDE_JSON, '/home/box/.claude.json'),
+  mountFlag(statePath('gh'), '/home/box/.config/gh'),
   // No .gitconfig mount: git's atomic-rename writes break on a single-file bind
   // mount. It is written to the container FS by gh-setup-git-identity and copied
   // to the host for DooD task mounts afterward.
@@ -1693,8 +1803,12 @@ const MOUNTS = [
 // but --group-add guarantees access from the first second.
 let socketGroupFlag = '';
 if (MODEF.isDooD || MODEF.needsDockerd) {
-  const gidProbe = await $({ mirror: false })`stat -c %g /var/run/docker.sock`;
-  const hostDockerGid = (gidProbe.stdout || '').trim();
+  // Node's stat follows the /var/run/docker.sock symlink and reports the real
+  // socket GID on both Linux and macOS (macOS has no GNU `stat -c`).
+  let hostDockerGid = '';
+  try {
+    hostDockerGid = String(fs.statSync('/var/run/docker.sock').gid);
+  } catch {}
   if (/^\d+$/.test(hostDockerGid)) {
     socketGroupFlag = `--group-add ${hostDockerGid}`;
     console.log(`>>> Host docker socket GID: ${hostDockerGid} (added to box via --group-add for ${MODE})`);
@@ -1897,8 +2011,7 @@ nextStep('Fixing mount permissions');
 const idResult = await run(`docker exec ${CONTAINER} id -u box`);
 const uidGid = idResult.stdout.trim();
 log(`Detected UID: ${uidGid}`);
-await run(`chown -R ${uidGid}:${uidGid} /root/.hive-mind/claude /root/.hive-mind/codex /root/.hive-mind/gh /root/.hive-mind/antigravity-cli`);
-await run(`chown ${uidGid}:${uidGid} /root/.hive-mind/claude.json`);
+await chownHostState([...STATE_DIRS, STATE_CLAUDE_JSON], `${uidGid}:${uidGid}`);
 
 nextStep('Checking agent --version (final container)');
 await dockerSh('agent --version');
@@ -2126,10 +2239,12 @@ else
   exec docker exec ${CONTAINER} bash -l "$@"
 fi
 `;
-const helperPath = '/usr/local/bin/hive-mind-shell';
+const helperPath = SHELL_HELPER_PATH;
+const helperDir = path.dirname(helperPath);
 const helperB64 = Buffer.from(shellHelper).toString('base64');
-await run(`echo ${helperB64} | base64 -d > ${helperPath}`);
-await run(`chmod +x ${helperPath}`);
+await run(`mkdir -p ${shellQuote(helperDir)}`);
+await run(`echo ${helperB64} | base64 -d > ${shellQuote(helperPath)}`);
+await run(`chmod +x ${shellQuote(helperPath)}`);
 const helperVerify = await $({ mirror: false })`${helperPath} -c whoami`;
 const helperUser = (helperVerify.stdout || '').trim();
 if (helperUser !== 'box') {
@@ -2187,15 +2302,16 @@ if (MODEF.isDooD && gitIdentityConfigured) {
   // Copy the bot's freshly-written .gitconfig OUT to a host file and symlink the
   // task's mount source to it. Docker follows symlink sources, so the task gets
   // the real identity as a file. (hive-mind DooD-support gap — reported in #1962.)
-  await run(`docker cp ${CONTAINER}:/home/box/.gitconfig /root/.hive-mind/gitconfig`);
-  await run(`bash -c 'rm -rf /home/box/.gitconfig && ln -sfn /root/.hive-mind/gitconfig /home/box/.gitconfig'`);
+  const hostGitconfig = statePath('gitconfig');
+  await run(`docker cp ${CONTAINER}:/home/box/.gitconfig ${shellQuote(hostGitconfig)}`);
+  await run(`rm -rf /home/box/.gitconfig && ln -sfn ${shellQuote(hostGitconfig)} /home/box/.gitconfig`);
   // Verify the host file carries user.name, else the next task fails pre-flight.
-  const gitProbe = await $({ mirror: false })`bash -c ${'test -f /root/.hive-mind/gitconfig && grep -q "name = " /root/.hive-mind/gitconfig && echo OK'}`;
+  const gitProbe = await $({ mirror: false })`bash -c ${`test -f ${shellQuote(hostGitconfig)} && grep -q "name = " ${shellQuote(hostGitconfig)} && echo OK`}`;
   if ((gitProbe.stdout || '').trim() === 'OK') {
-    console.log('>>> DooD git identity persisted: /home/box/.gitconfig -> /root/.hive-mind/gitconfig (has user.name)');
+    console.log(`>>> DooD git identity persisted: /home/box/.gitconfig -> ${hostGitconfig} (has user.name)`);
   } else {
     console.error('>>> ERROR: git identity not persisted to host — isolation tasks would fail "Git identity not configured".');
-    await run(`bash -c 'ls -la /root/.hive-mind/gitconfig 2>&1; echo ---; cat /root/.hive-mind/gitconfig 2>/dev/null'`, { ignoreErrors: true });
+    await run(`ls -la ${shellQuote(hostGitconfig)} 2>&1; echo ---; cat ${shellQuote(hostGitconfig)} 2>/dev/null`, { ignoreErrors: true });
     process.exit(1);
   }
 }
@@ -2286,6 +2402,15 @@ if (config.mtproxy) {
 //   - the selected proxy image          (classic mtproxy/mtproxy by default; mtg if selected)
 //   - any image referenced by a RUNNING container (belt-and-suspenders)
 // CONTAINERS: every container that is not currently running is removed.
+//
+// This sweep is intentionally REMOTE-ONLY. On a developer's local Docker Desktop
+// it would remove unrelated stopped containers, images, and volumes. Local mode
+// only reclaims dangling layers/build cache created by this deploy.
+if (LOCAL) {
+  nextStep('Local mode: skipping global image/container reclaim');
+  await run(`docker image prune -f`, { ignoreErrors: true });
+  await run(`docker builder prune -f`, { ignoreErrors: true });
+} else {
 nextStep('Reclaiming disk: removing all images and containers not in use');
 const KEEP_IMAGE_REFS = [
   `${CONTAINER}-configured:latest`,
@@ -2334,6 +2459,7 @@ await run(`echo ${cleanupB64} | base64 -d > /tmp/hive-cleanup.sh && bash /tmp/hi
 console.log('>>> Disk reclaim complete. Remaining images:');
 await run('docker images', { ignoreErrors: true });
 await run('docker system df', { ignoreErrors: true });
+}
 
 nextStep('Bot logs');
 await run(`docker logs --tail 30 ${CONTAINER}`);

@@ -5,6 +5,41 @@ defined in `.lenv` (`SERVER_IP`, `SERVER_USER`, `SERVER_PASS`) and runs it
 there. The local script supports both hive-mind image variants and several
 cleanup modes.
 
+## Local Docker deployment (macOS and Linux)
+
+`deploy-local-docker.mjs` runs the same `deploy-docker.mjs` core against the
+local Docker daemon. It does **not** use SSH, jump hosts, server reboots, swap
+provisioning, or server backups; those are host-provisioning steps in
+`deploy-remote-docker.mjs`, not part of building the bot container.
+
+```bash
+# From this directory, with .lenv present:
+node deploy-local-docker.mjs
+
+# Equivalent to the above, but keep the full dind image capability:
+node deploy-local-docker.mjs --image-variant dind
+
+# Override the persistent state location:
+node deploy-local-docker.mjs --state-dir "$HOME/.local/share/hive-mind"
+```
+
+Local defaults:
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| Image variant | `plain` | Use `--image-variant dind` if tasks need Docker isolation. |
+| Isolation mode (dind only) | `dind` | Self-contained nested daemon; avoids needing a writable host `/home/box`, which macOS cannot provide without sudo. |
+| State directory | `~/.hive-mind` | Mounted into the container; holds claude/codex/antigravity/gh config. |
+| Shell helper | `~/.local/bin/hive-mind-shell` | No write access to `/usr/local/bin` required. |
+
+On macOS, Docker Desktop maps bind-mount ownership for the container user, so the
+deploy skips host `chown` to the container's box UID. On Linux, a non-root deploy
+performs that ownership fix through a short-lived root container, so it still does
+not need `sudo`.
+
+MTProxy is not supported by local macOS deployment because its MSS rules require
+Linux iptables; deploy the bot without the proxy locally, or run it on Ubuntu.
+
 ## Image variants
 
 The deploy supports two hive-mind images, selected with `--image-variant`:

@@ -6,7 +6,8 @@ auto-fix tooling for the hive-mind host and its optional MTProto proxy.
 
 ## Layout
 
-- `deploy-docker.mjs`: local Docker deployment entry point.
+- `deploy-local-docker.mjs`: local Docker deployment entry point (macOS and Linux).
+- `deploy-docker.mjs`: shared Docker deployment core, also runnable directly on a host.
 - `deploy-remote-docker.mjs`: remote deployment over SSH/SFTP.
 - `update-docker.mjs`: update the running hive-mind container and restart the bot.
 - `diagnose-mtproxy.mjs`: end-to-end Telegram MTProto proxy diagnostics, including API text verification.
@@ -24,6 +25,7 @@ Run these commands from this directory so relative paths resolve:
 
 ```bash
 cp .lenv.example .lenv
+node deploy-local-docker.mjs
 node deploy-remote-docker.mjs --mtproxy-only --mtproxy-update --verify-mtproxy
 ./diagnose-mtproxy.mjs --capture --restart-telegram --strict
 TELEGRAM_ENV_FILE=/path/to/telegram.env ./diagnose-mtproxy.mjs --api-test --media-seconds 0
@@ -32,6 +34,14 @@ node scripts/mtproxy/proxy-matrix.mjs --list
 TELEGRAM_ENV_FILE=/path/to/telegram.env node scripts/mtproxy/proxy-matrix.mjs
 node auto-fix.mjs --disk-report
 ```
+
+Local deployment runs `deploy-docker.mjs` against the local Docker daemon,
+without SSH, jump hosts, host reboots, swap provisioning, or server backups. It
+defaults to the simpler `plain` image and stores persistent bot state in
+`~/.hive-mind` (override with `--state-dir`). Use `--image-variant dind` to run
+the dind image locally; local dind defaults to the self-contained nested daemon
+so macOS does not need a writable `/home/box`. MTProxy is not supported by local
+macOS deployment because its MSS rules require Linux iptables.
 
 Normal auto-fix runs print container disk use by task, including the container,
 its `start-command` execution UUID and the GitHub issue or pull request. The
