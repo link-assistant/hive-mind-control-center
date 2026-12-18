@@ -36,7 +36,7 @@ Local defaults:
 | --- | --- | --- |
 | Image variant | `plain` | Mounts the host Docker socket, so `--isolation docker` tasks run on the host daemon. Use `--image-variant dind` for a self-contained nested daemon. |
 | Isolation mode (dind only) | `dind` | Self-contained nested daemon; avoids needing a writable host `/home/box`, which macOS cannot provide without sudo. |
-| State directory | `~/.hive-mind` | Default location for separated auth and bot state. |
+| State directory | `~/.hive-mind` | Persistent auth/state root; `hive/` is mounted at `/home/box/.hive-mind` for bot state, logs and locks. |
 | Shell helper | `~/.local/bin/hive-mind-shell` | No write access to `/usr/local/bin` required. |
 | `gh` auth | `separate` | `~/.hive-mind/gh`, so the container never inherits the host token. |
 | `claude` / `codex` auth | `host` on macOS; `separate` on Linux/remote | macOS shares the existing host login/config with audited dirs overlaid from state; Linux/remote keep everything under the state directory to avoid UID 1001 ownership changes. |
@@ -46,6 +46,13 @@ On macOS, Docker Desktop maps bind-mount ownership for the container user, so th
 deploy skips host `chown` to the container's box UID. On Linux, a non-root deploy
 performs that ownership fix through a short-lived root container, so it still does
 not need `sudo`.
+
+The deploy bind-mounts `--state-dir/hive` at `/home/box/.hive-mind` and verifies
+that the final container has the mount. This keeps `state/solve-locks`, logs and
+other bot state persistent. Docker-isolated tasks require the bind so Hive Mind
+can translate `/home/box/.hive-mind/state/solve-locks` to a backing source
+visible to the selected daemon; without it, task launch fails with
+`Docker mount backing could not be verified` before the task starts.
 
 ### Auth mount isolation
 

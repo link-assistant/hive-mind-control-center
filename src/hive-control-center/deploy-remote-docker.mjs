@@ -1895,6 +1895,7 @@ const runMtproxyOnly = async () => {
   try {
     await ssh(`rm -rf ${MTPROXY_ONLY_REMOTE_DIR} && mkdir -p ${MTPROXY_ONLY_REMOTE_DIR} && chmod 700 ${MTPROXY_ONLY_REMOTE_DIR}`, { silent: true });
     await scp(resolve(__dirname, 'deploy-docker.mjs'), `${MTPROXY_ONLY_REMOTE_DIR}/deploy-docker.mjs`);
+    await scp(resolve(__dirname, 'deploy-state-mount.lib.mjs'), `${MTPROXY_ONLY_REMOTE_DIR}/deploy-state-mount.lib.mjs`);
     await scp(resolve(__dirname, '.lenv'), `${MTPROXY_ONLY_REMOTE_DIR}/.lenv`);
     await ssh(`chmod 600 ${MTPROXY_ONLY_REMOTE_DIR}/.lenv && chmod +x ${MTPROXY_ONLY_REMOTE_DIR}/deploy-docker.mjs`, { silent: true });
     await sshTTY(`cd ${MTPROXY_ONLY_REMOTE_DIR} && exec node deploy-docker.mjs ${innerFlags}`);
@@ -1934,6 +1935,7 @@ const runMtproxyUndeploy = async () => {
   try {
     await ssh(`rm -rf ${MTPROXY_UNDEPLOY_REMOTE_DIR} && mkdir -p ${MTPROXY_UNDEPLOY_REMOTE_DIR} && chmod 700 ${MTPROXY_UNDEPLOY_REMOTE_DIR}`, { silent: true });
     await scp(resolve(__dirname, 'deploy-docker.mjs'), `${MTPROXY_UNDEPLOY_REMOTE_DIR}/deploy-docker.mjs`);
+    await scp(resolve(__dirname, 'deploy-state-mount.lib.mjs'), `${MTPROXY_UNDEPLOY_REMOTE_DIR}/deploy-state-mount.lib.mjs`);
     await scp(resolve(__dirname, '.lenv'), `${MTPROXY_UNDEPLOY_REMOTE_DIR}/.lenv`);
     await ssh(`chmod 600 ${MTPROXY_UNDEPLOY_REMOTE_DIR}/.lenv && chmod +x ${MTPROXY_UNDEPLOY_REMOTE_DIR}/deploy-docker.mjs`, { silent: true });
     await sshTTY(`cd ${MTPROXY_UNDEPLOY_REMOTE_DIR} && exec node deploy-docker.mjs ${innerFlags}`);
@@ -2638,6 +2640,7 @@ await ssh(`rm -f ${REMOTE_DIR}/docker-restart-locally.mjs`, { ignoreErrors: true
 
 nextStep('Copying files to server');
 await scp(resolve(__dirname, 'deploy-docker.mjs'), `${REMOTE_DIR}/deploy-docker.mjs`);
+await scp(resolve(__dirname, 'deploy-state-mount.lib.mjs'), `${REMOTE_DIR}/deploy-state-mount.lib.mjs`);
 await scp(resolve(__dirname, '.lenv'), `${REMOTE_DIR}/.lenv`);
 
 nextStep('Making script executable');

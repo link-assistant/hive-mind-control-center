@@ -33,6 +33,7 @@ const fs = await import('node:fs');
 const crypto = await import('node:crypto');
 const os = await import('node:os');
 const path = await import('node:path');
+const { findPersistentStateMount, persistentStateMount } = await import('./deploy-state-mount.lib.mjs');
 
 const config = makeConfig({
   yargs: ({ yargs, getenv }) =>
@@ -47,7 +48,7 @@ const config = makeConfig({
       .option('state-dir', {
         type: 'string',
         default: getenv('HIVE_MIND_STATE_DIR') || '',
-        description: 'Host directory for persistent bot config (default: /root/.hive-mind, or ~/.hive-mind with --local)',
+        description: 'Host directory for persistent bot config and state (default: /root/.hive-mind, or ~/.hive-mind with --local); hive/ is mounted at /home/box/.hive-mind',
       })
       .option('shell-helper-path', {
         type: 'string',
@@ -357,7 +358,9 @@ const AUTH_OVERLAYS = [
     : []),
 ];
 const ALL_AUTH_MOUNTS = [...AUTH_MOUNTS, ...AUTH_OVERLAYS];
+const STATE_MOUNT = persistentStateMount(STATE_DIR);
 console.log(`>>> Auth mounts: ${AUTH_MOUNTS.map((mount) => `${mount.name}=${mount.setting}`).join(', ')}`);
+console.log(`>>> Persistent state mount: ${STATE_MOUNT.source} -> ${STATE_MOUNT.target}`);
 if (AUTH_OVERLAYS.length) {
   console.log(`>>> Auth config overlays: ${AUTH_OVERLAYS.map((mount) => `${mount.name}=separate`).join(', ')}`);
 }
@@ -1850,9 +1853,10 @@ const AUTH_DIRS = [
 const OWNED_AUTH_PATHS = [
   ...new Set(ALL_AUTH_MOUNTS.filter((mount) => mount.source === mount.separatePath).map((mount) => mount.source)),
 ];
+const OWNED_HOST_PATHS = [...new Set([...OWNED_AUTH_PATHS, STATE_MOUNT.source])];
 const SHARED_HOST_AUTH_PATHS = AUTH_MOUNTS.filter((mount) => mount.setting === 'host').map((mount) => mount.source);
 const CLAUDE_JSON_AUTH_FILE = AUTH_MOUNTS.find((mount) => mount.name === 'claude-json').source;
-await run(`mkdir -p ${AUTH_DIRS.map(shellQuote).join(' ')}`);
+await run(`mkdir -p ${[...AUTH_DIRS, STATE_MOUNT.source].map(shellQuote).join(' ')}`);
 // claude.json is bind-mounted as a FILE (see MOUNTS below), so the source MUST
 // exist before `docker run` — otherwise Docker auto-creates it as a DIRECTORY and
 // breaks .claude.json entirely. But it must NOT be an EMPTY file: claude parses it
@@ -1866,8 +1870,8 @@ if (SHARED_HOST_AUTH_PATHS.length && (!LOCAL || process.platform === 'linux')) {
   console.log(`>>>          ${SHARED_HOST_AUTH_PATHS.join(', ')}`);
   console.log('>>>          Use --<tool>-auth separate (or a custom path) if that is not intended.');
 }
-if (OWNED_AUTH_PATHS.length) {
-  await chownHostState(OWNED_AUTH_PATHS, `${BOX_UID}:${BOX_GID}`);
+if (OWNED_HOST_PATHS.length) {
+  await chownHostState(OWNED_HOST_PATHS, `${BOX_UID}:${BOX_GID}`);
 }
 // NOTE: .gitconfig is deliberately NOT bind-mounted as a file. git writes its
 // config via a temp-file + atomic rename, which fails with "Device or resource
@@ -1926,7 +1930,7 @@ nextStep('Starting final container with bot');
 // Volume mounts persist claude config, codex config, antigravity config,
 // claude.json, gh auth, and git identity across restarts/rebuilds. Each source
 // is resolved from --auth-mode / --*-auth (host, separate, or a custom path).
-const MOUNTS = ALL_AUTH_MOUNTS.map((mount) => mountFlag(mount.source, mount.target)).join(' ');
+const MOUNTS = [...ALL_AUTH_MOUNTS, STATE_MOUNT].map((mount) => mountFlag(mount.source, mount.target)).join(' ');
 // No .gitconfig mount: git's atomic-rename writes break on a single-file bind
 // mount. It is written to the container FS by gh-setup-git-identity and copied
 // to the host for DooD task mounts afterward.
@@ -1990,6 +1994,20 @@ if (finalStatus !== 'running') {
   process.exit(1);
 }
 console.log('>>> Final container is running');
+
+nextStep('Verifying persistent state mount');
+const stateInspect = await $({ mirror: false })`docker inspect ${CONTAINER}`;
+let stateContainer = null;
+try {
+  [stateContainer] = JSON.parse(stateInspect.stdout);
+} catch {}
+const verifiedStateMount = findPersistentStateMount(stateContainer?.Mounts, STATE_DIR);
+if (!verifiedStateMount) {
+  console.error(`>>> ERROR: final container lacks the required bind mount ${STATE_MOUNT.source} -> ${STATE_MOUNT.target}`);
+  await run(`docker inspect ${CONTAINER}`, { ignoreErrors: true });
+  process.exit(1);
+}
+console.log(`>>> Persistent state mount verified: ${verifiedStateMount.Source} -> ${verifiedStateMount.Destination}`);
 
 if (MODEF.needsDockerd) {
   nextStep('Waiting for nested dockerd to be ready');
@@ -2165,8 +2183,8 @@ nextStep('Fixing mount permissions');
 const idResult = await run(`docker exec ${CONTAINER} id -u box`);
 const uidGid = idResult.stdout.trim();
 log(`Detected UID: ${uidGid}`);
-if (OWNED_AUTH_PATHS.length) {
-  await chownHostState(OWNED_AUTH_PATHS, `${uidGid}:${uidGid}`);
+if (OWNED_HOST_PATHS.length) {
+  await chownHostState(OWNED_HOST_PATHS, `${uidGid}:${uidGid}`);
 }
 
 nextStep('Checking agent --version (final container)');

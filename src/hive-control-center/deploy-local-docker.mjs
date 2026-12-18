@@ -43,7 +43,8 @@ Runs deploy-docker.mjs against the local Docker daemon. Defaults:
   --image-variant plain        simplest local image; still supports Docker
                                isolation by mounting the host daemon socket
   --isolation-mode dind        only when the dind image is selected
-  --state-dir ~/.hive-mind     persistent config/auth state
+  --state-dir ~/.hive-mind     persistent config/auth and bot state (hive/ is
+                               mounted at /home/box/.hive-mind)
   --shell-helper-path ~/.local/bin/hive-mind-shell
 
 Auth mounts (each accepts "host", "separate", or a custom path):
