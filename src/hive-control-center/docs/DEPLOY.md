@@ -382,8 +382,17 @@ Always performed:
 
 - Stop and remove the running `hive-mind` container.
 - Remove the previous committed image `hive-mind-configured:latest`.
+- Remove stale version tags from the active hive-mind image repository, keeping
+  only `latest`, the selected tag, and the concrete version this deploy resolved.
+  This runs for both plain and dind variants.
 - `docker image prune -f && docker system prune -f` (removes dangling images
   and the standard system junk; does NOT touch named images or volumes).
+
+Local deployments additionally remove every previous hive-mind image (matching
+the hive-mind repositories or OCI labels) that is not backing a running
+container, then prune dangling layers and build cache. Unrelated local images,
+containers, and volumes are left alone; the full global sweep remains
+remote-only.
 
 ### 2. Default — remove the *inactive* hive-mind variant
 

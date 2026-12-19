@@ -1652,13 +1652,17 @@ if (VARIANT.supportsIsolationModes || MODEF.isDooD) {
 // 2.0.13 left behind by a previous deploy) is now unused and wastes ~28 GB each.
 // `docker image prune -f` below only removes *dangling* (untagged) layers, so it
 // never reclaims these still-tagged old versions — we must remove them explicitly.
-// We keep exactly two tags: `latest` and the concrete version this deploy resolved
-// to (RESOLVED_VERSION). Anything else under ACTIVE_REPO is a stale prior release.
-// `docker rmi <repo>:<tag>` only untags; shared layers stay until the new image no
-// longer references them, so the active image is never harmed.
-if (VARIANT.supportsIsolationModes && RESOLVED_VERSION) {
+// We keep `latest`, the tag this deploy selected (ACTIVE_TAG), and the concrete
+// version this deploy resolved to (RESOLVED_VERSION when available). Anything
+// else under ACTIVE_REPO is a stale prior release. This cleanup must run for
+// BOTH variants: the plain image previously skipped it because the old guard
+// checked VARIANT.supportsIsolationModes, leaving old multi-GB tags behind.
+// `docker rmi <repo>:<tag>` only untags; shared layers stay until the new image
+// no longer references them, so the active image is never harmed.
+{
   nextStep('Removing old version tags of active hive-mind variant');
-  const keepTags = new Set(['latest', RESOLVED_VERSION, ACTIVE_TAG]);
+  const keepTags = new Set(['latest', ACTIVE_TAG]);
+  if (RESOLVED_VERSION) keepTags.add(RESOLVED_VERSION);
   const listResult = await run(
     `docker images ${ACTIVE_REPO} --format '{{.Tag}}'`,
     { ignoreErrors: true, silent: false }
@@ -2596,13 +2600,54 @@ if (config.mtproxy) {
 //   - any image referenced by a RUNNING container (belt-and-suspenders)
 // CONTAINERS: every container that is not currently running is removed.
 //
-// This sweep is intentionally REMOTE-ONLY. On a developer's local Docker Desktop
-// it would remove unrelated stopped containers, images, and volumes. Local mode
-// only reclaims dangling layers/build cache created by this deploy.
+// The full sweep is intentionally REMOTE-ONLY. On a developer's local Docker
+// Desktop it would remove unrelated stopped containers, images, and volumes.
+// Local mode instead removes every previous hive-mind image (identified by repo
+// name or the hive-mind OCI labels) that is not backing a running container, so
+// stale tags and dangling committed snapshots do not accumulate.
 if (LOCAL) {
-  nextStep('Local mode: skipping global image/container reclaim');
-  await run(`docker image prune -f`, { ignoreErrors: true });
-  await run(`docker builder prune -f`, { ignoreErrors: true });
+  nextStep('Local mode: reclaiming previous hive-mind images');
+  const hiveRepos = [...new Set([
+    ...Object.values(VARIANTS).map((v) => stripTag(v.image)),
+    `${CONTAINER}-configured`,
+    ACTIVE_REPO,
+  ])];
+  const localKeepRefs = [
+    IMAGE,
+    ...(RESOLVED_VERSION ? [`${ACTIVE_REPO}:${RESOLVED_VERSION}`] : []),
+  ];
+  const localCleanupScript = `#!/bin/bash
+set +e
+keep=""
+for c in $(docker ps -q); do
+  keep="$keep
+$(docker inspect --format '{{.Image}}' "$c" 2>/dev/null | sed 's/^sha256://')"
+done
+for ref in ${localKeepRefs.map((ref) => shellQuote(ref)).join(' ')}; do
+  id=$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null | sed 's/^sha256://')
+  [ -n "$id" ] && keep="$keep
+$id"
+done
+candidates=$(
+  {
+    docker images --no-trunc --filter 'label=org.opencontainers.image.title=hive-mind' -q
+    ${hiveRepos.map((repo) => `docker images --no-trunc -q ${shellQuote(repo)}`).join('\n    ')}
+  } | sed 's/^sha256://' | sort -u
+)
+for id in $candidates; do
+  match=""
+  for k in $keep; do
+    case "$id" in "$k"*) match=1;; esac
+  done
+  if [ -z "$match" ]; then echo ">>> removing previous hive-mind image $id"; docker rmi -f "$id"; fi
+done
+docker image prune -f
+docker builder prune -f
+`;
+  const localCleanupB64 = Buffer.from(localCleanupScript).toString('base64');
+  await run(`echo ${localCleanupB64} | base64 -d > /tmp/hive-local-cleanup.sh && bash /tmp/hive-local-cleanup.sh; rm -f /tmp/hive-local-cleanup.sh`, { ignoreErrors: true });
+  console.log('>>> Remaining hive-mind images:');
+  await run(`docker images --filter 'label=org.opencontainers.image.title=hive-mind'`, { ignoreErrors: true });
 } else {
 nextStep('Reclaiming disk: removing all images and containers not in use');
 const KEEP_IMAGE_REFS = [
